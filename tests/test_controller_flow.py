@@ -2,6 +2,7 @@
 
 import json
 import sys
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -45,7 +46,10 @@ def test_candidate_diagnostics_log_check_categories_without_private_data(caplog)
     "scenario",
     [
         "stable", "moving", "conflict", "fallback", "aggregate", "aggregate-legacy",
+        "changed-checks", "changed-image", "changed-protection", "legacy-policy",
+        "resumed-repair-changed-checks",
         "moving-operator-failure", "partial-review", "edited-issue", "unassigned-issue",
+        "withdrawn-review", "edited-prepared-review", "withdrawn-after-push",
     ],
 )
 def test_issue_and_review_update_the_same_pull(tmp_path, monkeypatch, scenario, caplog):
@@ -66,6 +70,9 @@ def test_issue_and_review_update_the_same_pull(tmp_path, monkeypatch, scenario, 
     git(repo, "init", "-q")
     (repo / "value").write_text("zero\n")
     git(repo, "add", "value")
+    if scenario == "stable":
+        (repo / "example.py").write_text("initial_value = 72\n")
+        git(repo, "add", "example.py")
     git(
         repo,
         "-c",
@@ -79,6 +86,9 @@ def test_issue_and_review_update_the_same_pull(tmp_path, monkeypatch, scenario, 
     base = git(repo, "rev-parse", "HEAD").decode().strip()
     target = {"main": base, "release": base}
     move_at_push = scenario == "moving"
+    review_changed = False
+    review_race = scenario in {"withdrawn-review", "edited-prepared-review", "withdrawn-after-push"}
+    interrupt_push = scenario in {"edited-prepared-review", "withdrawn-after-push"}
     aggregate = scenario.startswith("aggregate")
     prior = RouteEvidence("coding", "earlier", "actual", {}, "earlier-model")
     last = RouteEvidence("coding", "latest", "actual", {}, "latest-model")
@@ -104,6 +114,8 @@ def test_issue_and_review_update_the_same_pull(tmp_path, monkeypatch, scenario, 
         number=3, title="change value", state="open", labels=[{"name": "agent:ready"}],
         assignees=[{"login": "app[bot]"}]
     )
+    if scenario == "stable":
+        issue["body"] = "The default in example.py:1 is outdated."
 
     class API(FakeGitHub):
         def rest(self, method, path, **kw):
@@ -144,7 +156,12 @@ def test_issue_and_review_update_the_same_pull(tmp_path, monkeypatch, scenario, 
             git(path, "fetch", str(repo), sha)
 
         def push(self, name, path, branch, expected_head, commit, **kwargs):
-            nonlocal move_at_push
+            nonlocal move_at_push, review_changed, interrupt_push
+            if self.pulls and scenario == "withdrawn-review":
+                review_changed = True
+            if self.pulls and interrupt_push and scenario == "edited-prepared-review":
+                interrupt_push = False
+                raise controller.TargetMoved("interrupted before push")
             if self.pulls and move_at_push:
                 move_at_push = False
                 target["release"] = commit_file(
@@ -157,6 +174,9 @@ def test_issue_and_review_update_the_same_pull(tmp_path, monkeypatch, scenario, 
             git(repo, "update-ref", "refs/heads/" + branch, commit, expected_head)
             if self.pulls:
                 self.pulls[0]["head"]["sha"] = commit
+                if interrupt_push and scenario == "withdrawn-after-push":
+                    interrupt_push = False
+                    raise controller.TargetMoved("interrupted after push")
 
     class Executor:
         def execute(self, task, path, cancelled):
@@ -164,6 +184,9 @@ def test_issue_and_review_update_the_same_pull(tmp_path, monkeypatch, scenario, 
             is_review = "Review requests" in task.instructions
             assert task.verify_base_first is is_review
             assert task.inline_review_threads == int(is_review)
+            if scenario == "stable":
+                assert ("initial_value = 72" in task.instructions) is not is_review
+                assert ("issue-source" in task.context.read("sections", 1)["content"]) is not is_review
             if scenario == "fallback":
                 if is_review:
                     assert task.excluded_models == ()
@@ -264,12 +287,62 @@ def test_issue_and_review_update_the_same_pull(tmp_path, monkeypatch, scenario, 
     db = Store(tmp_path / "db", lambda: clock[0])
     api = API(None)
     cfg = {"checks": [["test"]], "base": "main", "mode": "canary"}
+    if scenario == "resumed-repair-changed-checks":
+        cfg["checks"] = [[sys.executable, "-c", "pass"]]
     if operator_failure:
         cfg.update(checks=[list(stock_check)], pull_checks={"21": [list(operator_check)]})
     reconcile(api, db, "a/b", {**cfg, "bot_login": "app[bot]"})
     if move_target:
         target["main"] = commit_file(base, "main-before", "main moved before editing\n")
     run = Controller(db, api, Executor(), cfg, "app[bot]").run
+    if scenario in {"changed-checks", "changed-image", "changed-protection", "legacy-policy"}:
+        from test_publish import ControllerStopped
+
+        def stop_before_publish(*args):
+            raise ControllerStopped()
+
+        with monkeypatch.context() as stopped:
+            stopped.setattr(controller.Publisher, "publish", stop_before_publish)
+            with pytest.raises(ControllerStopped):
+                run(db.claim())
+        clock[0] += 3600
+        job = db.claim()
+        old_sha = job["data"]["prepared"]["sha"]
+        if scenario == "legacy-policy":
+            job["data"]["prepared"].pop("verification_policy", None)
+        elif scenario == "changed-image":
+            cfg["verification_image"] = "new-image"
+        elif scenario == "changed-protection":
+            cfg["protected_paths"] = ["value"]
+        else:
+            cfg["checks"].append(["false"])
+        calls = []
+
+        class Recheck:
+            def verify_patch(self, task, path, patch, cancelled):
+                calls.append(task.checks)
+                assert b"+one" in patch
+                if scenario == "changed-protection":
+                    workspace = tmp_path / "protected-recheck"
+                    workspace.mkdir()
+                    return PlainExecutor(FixtureRunner(workspace), None).verify_patch(task, path, patch, cancelled)
+                if ("false",) in task.checks:
+                    raise ExecutionError("new check failed")
+                return SimpleNamespace(patch=patch, checks=(CheckEvidence(("rechecked",), 0, ""),))
+
+        Controller(db, api, Recheck(), cfg, "app[bot]").run(job)
+        assert calls == [tuple(map(tuple, cfg["checks"]))]
+        if scenario == "changed-protection":
+            assert not api.pulls and api.branch is None
+            retry = db.claim()
+            assert retry and not retry["data"].get("prepared")
+            assert not retry["data"].get("draft_checkpoints", {}).get("drafts")
+            assert "protected path" in retry["data"]["last_error"]
+        elif scenario == "changed-checks":
+            assert not api.pulls and api.branch is None
+        else:
+            assert api.branch == old_sha and "rechecked" in api.pulls[0]["body"]
+        return
     if scenario in {"edited-issue", "unassigned-issue"}:
         from github_harness_agent.store import LeaseLost
         with pytest.raises(LeaseLost):
@@ -345,17 +418,19 @@ def test_issue_and_review_update_the_same_pull(tmp_path, monkeypatch, scenario, 
         "value",
         1,
     )
-    monkeypatch.setattr(
-        controller,
-        "collect_reviews",
-        lambda *a, **kw: ReviewBatch(
-            api.branch,
-            tuple(candidate for candidate in (
-                (item, second, ambiguous) if scenario == "partial-review" else
-                (item,) if operator_failure else (item, ambiguous)
-            ) if candidate.key not in kw.get("seen", ())),
-        ),
-    )
+    def live_reviews(*args, seen, **kwargs):
+        candidates = (item, ambiguous)
+        if scenario == "partial-review":
+            candidates = (item, second, ambiguous)
+        elif review_race or operator_failure or scenario == "resumed-repair-changed-checks":
+            candidates = (item,)
+        if review_changed:
+            candidates = ()
+            if scenario == "edited-prepared-review":
+                candidates = (replace(item, key="edited-revision", body="Keep the original value."),)
+        return ReviewBatch(api.branch, tuple(candidate for candidate in candidates if candidate.key not in seen))
+
+    monkeypatch.setattr(controller, "collect_reviews", live_reviews)
     replies = []
     lag = True
 
@@ -409,7 +484,68 @@ def test_issue_and_review_update_the_same_pull(tmp_path, monkeypatch, scenario, 
             lambda *a, **kw: ReviewBatch(first, (item,)),
         )
     push_count = api.pushes
+    if scenario == "resumed-repair-changed-checks":
+        from test_publish import ControllerStopped
+
+        def stop_before_repair_push(*args, **kwargs):
+            raise ControllerStopped()
+
+        with monkeypatch.context() as stopped:
+            stopped.setattr(controller.Publisher, "advance", stop_before_repair_push)
+            with pytest.raises(ControllerStopped):
+                run(db.claim())
+
+        clock[0] += 3600
+        reopened = Store(tmp_path / "db", lambda: clock[0])
+        repair = reopened.claim()
+        assert repair["data"]["stage"] == "repair"
+        assert repair["data"]["prepared"]["review_keys"] == [item.key]
+        cfg["checks"].append([
+            sys.executable, "-c",
+            "from pathlib import Path\n"
+            "Path('rechecked-value').write_text(Path('value').read_text())\n"
+            "raise SystemExit(1)",
+        ])
+        verify_dir = tmp_path / "verify-resumed-review"
+        verify_dir.mkdir()
+        fixtures = FixtureRunner(verify_dir)
+        verifier = PlainExecutor(fixtures, None)
+        Controller(reopened, api, verifier, cfg, "app[bot]").run(repair)
+
+        assert api.branch == first and api.pushes == push_count and not replies
+        assert [file.read_text() for file in verify_dir.glob("*/rechecked-value")] == ["two\n"]
+        retry = reopened.claim()
+        assert retry["data"]["stage"] == "repair" and "prepared" not in retry["data"]
+        assert retry["data"]["finding_progress"]["last_verification"] == "failed"
+        assert item.key not in retry["data"]["seen"]
+        assert retry["data"]["draft_checkpoints"]["reviews"] == [item.key]
+        review_changed = True  # The maintainer withdraws this request before another attempt.
+        Controller(reopened, api, verifier, cfg, "app[bot]").run(retry)
+        with reopened.tx() as conn:
+            pending = json.loads(conn.execute("SELECT data FROM tasks").fetchone()[0])
+        assert pending["stage"] == "watch" and "draft_checkpoints" not in pending
+        assert pending["retired_draft_checkpoints"]["reviews"] == [item.key]
+        assert api.branch == first and api.pushes == push_count and not replies
+        return
     run(db.claim())
+    if scenario in {"edited-prepared-review", "withdrawn-after-push"}:
+        review_changed = True
+        clock[0] += 6
+        retry = db.claim()
+        assert retry["data"]["stage"] == "repair" and "prepared" in retry["data"]
+        run(retry)
+    if review_race:
+        with db.tx() as conn:
+            state = json.loads(conn.execute("SELECT data FROM tasks").fetchone()[0])
+        if scenario == "withdrawn-after-push":
+            assert api.pushes == push_count + 1
+            assert state["last_commit"] == api.branch
+            assert state["review_outcomes"][item.key]["commit"] == api.branch
+        else:
+            assert api.pushes == push_count and api.branch == first
+            assert state["stage"] == "watch" and "prepared" not in state
+            assert item.key not in state["seen"] and not replies
+        return
     if operator_failure:
         assert [(check.command, check.returncode) for check in rechecks] == [
             (stock_check, 0), (operator_check, 1),

@@ -30,6 +30,7 @@ from .review_recovery import (
 )
 from .providers import ProviderExhausted
 from .test_updates import (
+    focused_first_pr_tests,
     focused_python_tests as focused_pytest,
     has_runnable_test,
     passed_pytest_report,
@@ -241,6 +242,7 @@ class TaskSnapshot:
     first_pr_regression: bool = False
     focused_review_edit: bool = False
     observe_rollout: Callable | None = field(default=None, repr=False, compare=False)
+    regression_runner: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -533,7 +535,7 @@ def _protected(
     }
     check_args = {
         str(PurePosixPath(arg))
-        for command in task.checks
+        for command in (*task.checks, task.regression_runner)
         for arg in command
         if not arg.startswith("-")
     }
@@ -2161,10 +2163,13 @@ class PlainExecutor:
             if counterexample is None else ("verify-regression-counterexample",)
         )
         report = f".git/gha-regression-{uuid4().hex}.xml"
-        selectors = tuple(path for path in new_tests if path.endswith(".py"))
-        pytest = focused_pytest(task.checks, selectors, report, verbose=True)
-        if not (pytest and green_report and task.regression_archive):
-            return CheckEvidence(command, 1, "Run the new tests with the configured pytest launcher before checking the ancestor.")
+        if task.first_pr_regression:
+            focused = focused_first_pr_tests(task.checks, new_tests, report, task.regression_runner)
+        else:
+            selectors = tuple(path for path in new_tests if path.endswith(".py"))
+            focused = focused_pytest(task.checks, selectors, report, verbose=True)
+        if not (focused and green_report and task.regression_archive):
+            return CheckEvidence(command, 1, "Run the new tests with a configured focused test runner before checking the ancestor.")
         budget.claim("command", budget.limits.commands)
         with self.verification_runner.workspace(
             task.regression_archive if counterexample is None else archive,
@@ -2186,7 +2191,7 @@ class PlainExecutor:
                 )
             if self._regression_sources(workspace, budget, new_tests) != green_sources:
                 return CheckEvidence(command, 1, "The generated test sources must be byte-identical on both revisions.")
-            result = self._command(workspace, budget, pytest, checked=False)
+            result = self._command(workspace, budget, focused, checked=False)
             if result.returncode == 1:
                 red_report = self._command(workspace, budget, ("cat", report), checked=False)
                 proof = (
@@ -2226,7 +2231,7 @@ class PlainExecutor:
                 from .review_mock_replay import passing_callback_hint
 
                 if hint := passing_callback_hint(
-                    self, task, archive, budget, pytest, patch, new_tests,
+                    self, task, archive, budget, focused, patch, new_tests,
                     green_output, result.stdout.decode("utf-8", "replace"),
                 ):
                     detail += "\n" + hint
@@ -2325,8 +2330,9 @@ class PlainExecutor:
         if amended_test:
             selections.append((task.test_update,))
         new_python_tests = tuple(path for path in new_tests if path.endswith(".py"))
-        if task.require_new_tests and new_python_tests:
-            selections.append(new_python_tests)
+        regression_selection = tuple(new_tests) if task.first_pr_regression else new_python_tests
+        if task.require_new_tests and regression_selection:
+            selections.append(regression_selection)
         green_report = b""
         green_sources = ()
         green_output = ""
@@ -2355,12 +2361,15 @@ class PlainExecutor:
                     if any(check.returncode for check in checks):
                         break
                     report = f".git/gha-test-update-{uuid4().hex}.xml"
-                    focused = focused_pytest(
-                        task.checks, selectors, report, verbose=selectors == new_python_tests
-                    )
+                    if task.first_pr_regression and selectors == regression_selection:
+                        focused = focused_first_pr_tests(task.checks, selectors, report, task.regression_runner)
+                    else:
+                        focused = focused_pytest(
+                            task.checks, selectors, report, verbose=selectors == new_python_tests
+                        )
                     if not focused:
                         continue
-                    regression_green = task.regression_base and selectors == new_python_tests
+                    regression_green = task.regression_base and selectors == regression_selection
                     focused_workspace = (
                         self.verification_runner.workspace(archive, budget.remaining, budget.cancelled)
                         if regression_green else nullcontext(workspace)
@@ -2385,7 +2394,7 @@ class PlainExecutor:
                                 check = CheckEvidence(
                                     focused,
                                     1,
-                                    "The selected test coverage did not pass as executed pytest tests.",
+                                    "The selected tests must run and pass in the focused test report.",
                                 )
                             elif regression_green:
                                 green_report = result.stdout

@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 from urllib.parse import quote
 
 from .github import GitHubError, validate_repository
+from .first_pr import has_bug_label
+from .issue_clarification import maintainer_answer
 
 
 _CLOSING_REFERENCE = re.compile(
@@ -147,13 +149,27 @@ def reconcile(api, store, repo, config):
         params["labels"] = label
     scan = store.issue_scan_snapshot(repo)
     eligible_issues = set()
+
+    def refresh(issue):
+        number = issue["number"]
+        bug_label = config.get("bug_label", "bug")
+        if store.refresh_issue(repo, number, issue, bug_label=bug_label):
+            return
+        question = store.waiting_issue_question(repo, number)
+        if question:
+            answer = maintainer_answer(
+                api, repo, number, question, config["bot_login"], maintainer
+            )
+            if answer:
+                store.refresh_issue(repo, number, issue, answer=answer, bug_label=bug_label)
+
     for issue in api.paginate(
         f"/repos/{repo}/issues", params=params
     ):
         if "pull_request" in issue or not eligible(api, repo, issue, bot_login, label):
             continue
         eligible_issues.add(issue["number"])
-        store.refresh_issue(repo, issue["number"], issue)
+        refresh(issue)
         base = config["base"]
         sha = api.rest("GET", f"/repos/{repo}/git/ref/heads/{quote(base, safe='/')}")[
             "object"
@@ -165,6 +181,7 @@ def reconcile(api, store, repo, config):
                 "base": base,
                 "base_sha": sha,
                 "title": issue["title"],
+                "bug_labeled": has_bug_label(issue.get("labels", ()), config.get("bug_label", "bug")),
                 "branch": config.get("branch_prefix", "agent/")
                 + f"issue-{issue['number']}",
                 "body": issue.get("body") or "",
@@ -185,5 +202,5 @@ def reconcile(api, store, repo, config):
         else:
             if eligible(api, repo, current, bot_login, label):
                 eligible_issues.add(number)
-                store.refresh_issue(repo, number, current)
+                refresh(current)
     store.cancel_missing_issues(repo, eligible_issues, scan)

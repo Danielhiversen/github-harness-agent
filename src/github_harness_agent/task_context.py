@@ -279,6 +279,7 @@ def build_task_context(
     extra_evidence: str = "",
     history: Mapping[str, HistoryLoader] | None = None,
     source_context: str = "",
+    issue_source: tuple[str, str] | None = None,
 ) -> TaskContext:
     sources = dict(history or {})
     sections = {"task": instructions}
@@ -344,6 +345,13 @@ def build_task_context(
         preview.append(
             "Source excerpts from the current checkout\n"
             + excerpt(source_context, 4500)
+        )
+    if issue_source:
+        short, full = issue_source
+        sections["issue-source"] = full
+        preview.append(
+            "Issue references and nearby tests from the pinned checkout (quoted source). "
+            "Use read_task_context on 'issue-source' for the surrounding lines.\n" + short
         )
     sections["sections"] = "\n".join([*sections, *sources])
     return TaskContext("\n\n".join(preview), sections, sources)

@@ -62,12 +62,15 @@ def _iso(value):
     )
 
 
-def _select(db, repo, pull):
+def _select(db, repo, pull, issue=None):
     query = "SELECT * FROM tasks"
     params = []
     if repo is not None:
         query += " WHERE repo=?"
         params.append(repo)
+    if issue is not None:
+        query += " AND kind='issue' AND issue=? AND state!='superseded'"
+        params.append(issue)
     if pull is not None:
         query += """ AND ((kind='pull' AND issue=?) OR
           (kind='issue' AND json_extract(data,'$.pull')=? AND state!='superseded'))"""
@@ -108,9 +111,9 @@ def _active_finding(data, repo, pull):
     }
 
 
-def status(store, repo=None, pull=None):
+def status(store, repo=None, pull=None, *, issue=None):
     with store.tx() as db:
-        for row in _select(db, repo, pull):
+        for row in _select(db, repo, pull, issue):
             data = json.loads(row["data"])
             key = (row["repo"], row["kind"], row["issue"])
             models = db.execute(
@@ -162,6 +165,7 @@ def status(store, repo=None, pull=None):
                 "next_retry_at": _iso(row["due"]) if row["state"] == "queued" else None,
                 "last_error": last_error,
                 "blocker": data.get("pause_reason")
+                or (data.get("issue_question") or {}).get("text")
                 or (last_error if waiting else None)
                 or data.get("ci_diagnostic"),
                 "ci_failures": [
@@ -175,21 +179,27 @@ def status(store, repo=None, pull=None):
             }
 
 
-def control(store, repo, pull, command):
+def control(store, repo, pull, command, *, issue=None):
     expected = {"retry": "queued", "resume": "paused", "pause": "queued"}[command]
     with store.tx() as db:
-        rows = _select(db, repo, pull)
+        rows = _select(db, repo, pull, issue)
         if len(rows) != 1:
-            raise ValueError("Expected a single tracked job for this pull request")
+            target = "issue" if issue is not None else "pull request"
+            raise ValueError(f"Expected a single tracked job for this {target}")
         (row,) = rows
         if row["state"] != expected:
             raise ValueError(
                 f"{command} requires a {expected} job (current state {row['state']})"
             )
         data = json.loads(row["data"])
+        next_state = "queued"
         if command == "pause":
-            data["pause_reason"] = "operator paused this PR"
+            target = "issue" if issue is not None else "PR"
+            data["pause_reason"] = f"operator paused this {target}"
+            next_state = "paused"
         if command == "resume":
+            if (data.get("issue_question") or {}).get("comment_id"):
+                next_state = "waiting"
             progress = data.get("finding_progress") or {}
             if progress.get("consecutive_empty", 0) > EMPTY_ATTEMPTS_BEFORE_FOCUSED_RETRY:
                 progress.update(consecutive_empty=0, strategy="standard")
@@ -208,7 +218,7 @@ def control(store, repo, pull, command):
             WHERE repo=? AND kind=? AND issue=?""",
             (
                 json.dumps(data),
-                "paused" if command == "pause" else "queued",
+                next_state,
                 store.clock(),
                 repo,
                 row["kind"],

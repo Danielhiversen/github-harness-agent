@@ -1452,6 +1452,29 @@ def test_harness2_falls_back_to_completed_resumed_base_only_on_check_rejection(
     assert result.route_trace
 
 
+def test_reverified_harness2_patch_can_resume_as_a_base_draft(fixture):
+    import base64
+    from github_harness_agent.checkpoint import DraftCheckpoint
+    from github_harness_agent.controller import prepared_draft
+    from github_harness_agent.rebase import git
+
+    task, source, runner = fixture
+    (source / "number.txt").write_text("4\n")
+    patch = git(source, "diff", "--full-index", "--binary")
+    git(source, "reset", "--hard", task.base_sha)
+    config = {"backend": "harness2", "reviewed_guidance": "Use the repository defaults."}
+    envelope = prepared_draft(
+        {"parent": task.base_sha, "patch": base64.b64encode(patch).decode()},
+        "current-scope", config,
+    )
+    task = replace(
+        task, repository_guidance=config["reviewed_guidance"],
+        checkpoints={key: DraftCheckpoint.from_data(raw) for key, raw in envelope["drafts"].items()},
+    )
+    result = Harness2Executor(runner, ScriptedGateway(None)).execute(task, source)
+    assert result.patch == patch and result.checks[0].returncode == 0
+
+
 def test_rollout_reads_omitted_evidence_and_limits_command_output(fixture):
     from github_harness_agent.task_context import build_task_context
 

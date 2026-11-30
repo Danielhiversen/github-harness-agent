@@ -1,6 +1,7 @@
 """Run repository commands in disposable, network-isolated Linux containers."""
 
 import os
+import re
 import signal
 import subprocess
 import tempfile
@@ -121,6 +122,19 @@ class DockerRunner:
         self.image = image
         self.network = network
         self.runtime = runtime
+
+    def pin_image(self, cancelled):
+        """Use the inspected image ID for every verification workspace in this process."""
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", self.image):
+            result = run_process(
+                ["docker", "image", "inspect", "--format={{.Id}}", self.image],
+                30, cancelled, cap=4096,
+            )
+            image_id = result.stdout.strip()
+            if result.returncode or not re.fullmatch(rb"sha256:[0-9a-f]{64}", image_id):
+                raise ExecutionError("Could not identify the locally provisioned verification image")
+            self.image = image_id.decode("ascii")
+        return self.image
 
     @contextmanager
     def workspace(self, archive, remaining, cancelled):

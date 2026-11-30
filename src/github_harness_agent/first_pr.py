@@ -3,7 +3,23 @@
 import re
 
 
+FIRST_PR_REGRESSION_INSTRUCTIONS = (
+    "\n\nAdd a new runnable regression test using the repository's configured test framework. "
+    "Reproduce the reported bug through the same public API on both revisions. "
+    "The same named test must fail by assertion on the pinned baseline and pass with the fix."
+)
+
+
+def has_bug_label(labels, bug_label="bug"):
+    if not isinstance(bug_label, str) or not bug_label.strip():
+        raise ValueError("bug_label must be a nonempty label name")
+    names = (label.get("name") if isinstance(label, dict) else label for label in labels)
+    return any(isinstance(name, str) and name.casefold() == bug_label.casefold() for name in names)
+
+
 def reproducible_bug(title: str, body: str) -> bool:
+    if re.search(r"(?im)^#{1,6}[ \t]+issue type[ \t]*:?[ \t]*\n\s*bug(?: report)?[ \t]*$", body):
+        return True
     if re.search(r"\b(?:docs?|documentation|readme|typos?)\b", title, re.I) or re.match(
         r"\s*document\b", title, re.I
     ):
@@ -17,6 +33,21 @@ def reproducible_bug(title: str, body: str) -> bool:
     if all(sections.get(name) for name in ("expected", "actual", "steps")):
         return sections["expected"] != sections["actual"]
     text = f"{title}\n{body}"
+    # A count mismatch often describes the entire bug without using a word like "fails".
+    numbers = "zero one two three four five six seven eight nine ten".split()
+    count = r"\b(" + "|".join(numbers) + r"|\d+)\s+([\w-]+)"
+    expected = re.search(r"\bexpected\s*:?\s*(?:(?:only|exactly)\s+)?" + count, body, re.I)
+    if expected:
+        def quantity(amount):
+            return str(numbers.index(amount)) if amount in numbers else amount.lstrip("0") or "0"
+
+        wanted, noun = expected.groups()
+        if any(
+            word.removesuffix("s") == noun.lower().removesuffix("s")
+            and quantity(amount) != quantity(wanted.lower())
+            for amount, word in re.findall(count, text.lower())
+        ):
+            return True
     # Template headings alone are not evidence; require a concrete symptom.
     symptom = re.search(
         r"\b(?:crash(?:es|ed|ing)?|fails?|failed|broken|incorrect|wrong|unexpected|regression|"

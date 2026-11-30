@@ -6,7 +6,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from .github import GitHubError, validate_repository
-from .rebase import TargetBase
+from .rebase import RebaseConflict, TargetBase
 
 
 class StaleHead(RuntimeError):
@@ -175,7 +175,7 @@ class Publisher:
         self.journal.finish(key, {"sha": request.base_sha})
         return request.base_sha
 
-    def advance(self, update: BranchUpdate) -> str:
+    def advance(self, update: BranchUpdate, *, before_write: Callable[[], None] | None = None) -> str:
         self.authorize()
         repo = validate_repository(update.repo)
         key = f"push:{repo}:{update.branch}:{update.commit}"
@@ -201,10 +201,14 @@ class Publisher:
             kwargs = {
                 "verified_parent": update.verified_parent,
                 "target_base": update.target.sha,
-                "before_write": lambda: self._check_target(
-                    update.target, repo, update.pull
-                ),
             }
+        if before_write is not None or update.target is not None:
+            def guard():
+                if before_write is not None:
+                    before_write()
+                self._check_target(update.target, repo, update.pull)
+
+            kwargs["before_write"] = guard
         self.journal.begin(key, intent)
         self.authorize()
         try:
@@ -274,6 +278,11 @@ class Publisher:
                 )
             return matches[0] if matches else None
 
+        body = f"{request.summary.strip()}\n\nCloses #{request.issue}"
+        for heading, lines in (("Checks", request.checks), ("Limitations", request.limitations)):
+            if lines:
+                body += f"\n\n## {heading}\n\n" + "\n".join(f"- {line}" for line in lines)
+        metadata = {"title": request.title, "body": body}
         pull = lookup()
         entry = self.journal.get(key)
         if pull is not None:
@@ -283,21 +292,12 @@ class Publisher:
                 raise RuntimeError(
                     "matching pull request exists without matching publish intent"
                 )
+            return self._refresh_metadata(request, pull, key, entry, metadata)
         else:
             if entry and entry.get("result"):
                 raise ClosedPull("previously published pull request is unavailable")
-            body = f"{request.summary.strip()}\n\nCloses #{request.issue}"
-            if request.checks:
-                body += "\n\n## Checks\n\n" + "\n".join(
-                    f"- {check}" for check in request.checks
-                )
-            if request.limitations:
-                body += "\n\n## Limitations\n\n" + "\n".join(
-                    f"- {limitation}" for limitation in request.limitations
-                )
             intent = {
-                "title": request.title,
-                "body": body,
+                **metadata,
                 "head": request.branch,
                 "base": request.base,
                 "draft": True,
@@ -316,6 +316,43 @@ class Publisher:
                 if pull is None:
                     raise
         self.journal.finish(key, {"number": pull["number"]})
+        return pull
+
+    def _refresh_metadata(self, request, pull, key, entry, metadata):
+        number = pull["number"]
+        result = entry.get("result", {})
+        previous = result.get("metadata", {name: entry["intent"][name] for name in metadata})
+        pending = result.get("pending", {})
+        if previous == metadata and not pending:
+            if not result:
+                self.journal.finish(key, {"number": number})
+            return pull
+        path = f"/repos/{request.repo}/pulls/{number}"
+        self.authorize()
+        pull = self.github.rest("GET", path)
+        if pull["state"] != "open":
+            raise ClosedPull("pull request is closed")
+        if pull["head"]["sha"] != request.commit:
+            raise StaleHead("pull request head changed before refreshing its description")
+        changes = {}
+        for name, value in metadata.items():
+            if (previous[name] == value and name not in pending) or pull[name] == value:
+                continue
+            if pull[name] != previous[name] and pull[name] != pending.get(name):
+                raise RebaseConflict(f"maintainer edited the PR {name} during publication")
+            changes[name] = value
+        if changes:
+            # A later restart can recognize either side of an interrupted metadata write.
+            observed = {**previous, **{name: pull[name] for name in changes}}
+            self.journal.finish(key, {"number": number, "metadata": observed, "pending": changes})
+            self.authorize()
+            try:
+                pull = self.github.rest("PATCH", path, json=changes)
+            except GitHubError:
+                pull = self.github.rest("GET", path)
+                if any(pull[name] != value for name, value in changes.items()):
+                    raise
+        self.journal.finish(key, {"number": number, "metadata": metadata})
         return pull
 
     def _mark_ready(self, request: PublishRequest, pull: dict) -> dict:

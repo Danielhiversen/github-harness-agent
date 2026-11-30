@@ -45,6 +45,8 @@ class FakeGitHub:
             assert "Closes #3" in json["body"]
             result = {
                 "number": 21,
+                "title": json["title"],
+                "body": json["body"],
                 "html_url": "https://github.com/a/b/pull/21",
                 "node_id": "PR_21",
                 "head": {"sha": self.branch},
@@ -56,6 +58,10 @@ class FakeGitHub:
             self.fail_once("pull")
             return result
         if method == "GET" and path.endswith("/pulls/21"):
+            return self.pulls[0]
+        if method == "PATCH" and path.endswith("/pulls/21"):
+            self.pulls[0].update(json)
+            self.fail_once("metadata")
             return self.pulls[0]
         raise AssertionError((method, path))
 
@@ -280,7 +286,32 @@ def test_edited_issue_resumes_its_journal_owned_publish_after_crash(failure):
     publisher = Publisher(github, Journal(data, lambda: None), lambda: None)
     with pytest.raises(ControllerStopped):
         publisher.publish(old)
-    new = replace(old, commit="c" * 40, title="Updated requirement", summary="Updated result")
+    new = replace(old, commit="c" * 40, title="Updated requirement", summary="Updated result", checks=("new-check",), ready=True)
     result = publisher.publish(new)
     assert result.number == 21 and result.head == "c" * 40
     assert github.pushes == 2 and len(github.pulls) == 1
+    assert github.pulls[0]["title"] == "Updated requirement"
+    assert "Updated result" in github.pulls[0]["body"] and "new-check" in github.pulls[0]["body"]
+    assert "Old result" not in github.pulls[0]["body"] and not result.draft
+
+
+def test_metadata_recovery_preserves_maintainer_edits():
+    from dataclasses import replace
+    from github_harness_agent.publish import Journal, Publisher, PublishRequest
+    from github_harness_agent.rebase import RebaseConflict
+
+    github = FakeGitHub(None, stopped=True)
+    writer = Publisher(github, Journal({}, lambda: None), lambda: None)
+    first = PublishRequest("a/b", 3, "main", "a" * 40, "agent/issue-3", Path("/unused"),
+                           "b" * 40, "Original title", "First summary", ("test",))
+    writer.publish(first)
+    github.failure = "metadata"
+    with pytest.raises(ControllerStopped):
+        writer.publish(replace(first, summary="Second summary"))
+    final = replace(first, summary="Third summary", ready=True)
+    writer.publish(final)
+    assert "Third summary" in github.pulls[0]["body"]
+    github.pulls[0]["body"] = "Maintainer notes"
+    with pytest.raises(RebaseConflict, match="maintainer edited"):
+        writer.publish(replace(final, summary="Fourth summary"))
+    assert github.pulls[0]["body"] == "Maintainer notes"

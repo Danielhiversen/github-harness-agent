@@ -55,6 +55,22 @@ def test_reconciliation_recovers_missed_delivery_and_waits_for_dependencies(tmp_
     assert db.claim() is None
 
 
+def test_bug_label_selects_proof_and_label_edits_fence_the_saved_job(tmp_path):
+    from github_harness_agent.store import LeaseLost
+
+    store, api = Store(tmp_path / "db"), FakeRepo()
+    api.blocked = False
+    cfg = {"base": "main", "bot_login": "agent-user", "bug_label": "Agent:Ready"}
+    reconcile(api, store, "owner/repo", cfg)
+    first = store.claim()
+    assert first["data"]["bug_labeled"] is True
+    edited = {"title": "fixture", "labels": [{"name": "unrelated"}]}
+    assert store.refresh_issue("owner/repo", 4, edited, bug_label=cfg["bug_label"])
+    with pytest.raises(LeaseLost):
+        store.check(first)
+    assert store.claim()["data"]["bug_labeled"] is False
+
+
 def pull(number, branch, *, body="", author="agent-user", head_repo="owner/repo"):
     return {
         "number": number,

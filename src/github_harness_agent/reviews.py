@@ -387,8 +387,6 @@ def collect_reviews(
             body = review["body"].strip()
             if not login or not body or not allowed(login):
                 continue
-            if review["state"] == "APPROVED" and not _BODY_REQUEST.search(body):
-                continue
             thread = f"review:{review['fullDatabaseId']}"
             review_context[thread] = review["body"]
             key = f"{thread}:{_digest(body, review.get('lastEditedAt'))}"

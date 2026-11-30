@@ -142,9 +142,13 @@ def test_collects_new_maintainer_conversation_comments_and_edits():
     assert edited.thread == item.thread and edited.key != item.key
 
 
-def test_approval_can_include_a_review_request():
+@pytest.mark.parametrize("body", [
+    "Please normalize the continent label.",
+    "Rename fetch to fetch_async before merging.",
+])
+def test_approval_can_include_a_review_request(body):
     github = ReviewGitHub()
-    github.reviews = [review(19, body="Please normalize the continent label.", state="APPROVED")]
+    github.reviews = [review(19, body=body, state="APPROVED")]
     github.pages = [[], []]
     (item,) = collect(github).items
     assert item.thread == "review:19"

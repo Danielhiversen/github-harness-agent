@@ -322,10 +322,10 @@ def main():
     logging.getLogger("github_harness_agent").setLevel(logging.INFO)
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True, type=Path)
-    parser.add_argument("--repo", help="Configured repository for a targeted once run")
-    parser.add_argument(
-        "--pull", type=int, help="Existing pull job number for a targeted once run"
-    )
+    parser.add_argument("--repo", help="Configured repository for the selected job")
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--pull", type=int, help="Pull request number")
+    target.add_argument("--issue", type=int, help="Assigned issue number for status and operator controls")
     parser.add_argument(
         "command",
         choices=[
@@ -341,18 +341,20 @@ def main():
     )
     args = parser.parse_args()
     pull = None
-    targeted = args.repo is not None or args.pull is not None
+    number = args.issue if args.issue is not None else args.pull
+    targeted = args.repo is not None or number is not None
     if args.command in {"pause", "retry", "resume"} or targeted:
         if (
             not args.repo
-            or args.pull is None
+            or number is None
             and args.command != "status"
-            or (args.pull is not None and not 0 < args.pull <= 2**63 - 1)
+            or (number is not None and not 0 < number <= 2**63 - 1)
+            or (args.command == "once" and args.issue is not None)
             or args.command not in {"once", "status", "pause", "resume", "retry"}
         ):
             parser.error(
-                "targeted execution requires once, --repo and a positive --pull number; "
-                "status and per-PR controls also support targeting"
+                "Use --repo and a positive --issue or --pull number for job controls. "
+                "Targeted once requires --repo and --pull."
             )
         if args.pull is not None:
             pull = (args.repo, args.pull)
@@ -373,12 +375,12 @@ def main():
     elif args.command in {"status", "pause", "retry", "resume"}:
         if args.command != "status":
             try:
-                control(store, args.repo, args.pull, args.command)
+                control(store, args.repo, args.pull, args.command, issue=args.issue)
             except ValueError as error:
                 parser.error(str(error))
-        rows = list(status(store, args.repo, args.pull))
-        if args.pull and not rows:
-            parser.error("Pull request has no tracked job")
+        rows = list(status(store, args.repo, args.pull, issue=args.issue))
+        if number is not None and not rows:
+            parser.error("No tracked job for the selected issue or pull request")
         for row in rows:
             print(json.dumps(row))
     elif args.command == "fence":

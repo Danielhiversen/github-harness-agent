@@ -70,3 +70,17 @@ def test_process_group_permission_denial_preserves_limit_error_and_terminates_ch
     with pytest.raises(worker.CommandOutputExceeded):
         worker.run_process(command, 10, lambda: False, cap=1024)
     assert children[0].returncode == -signal.SIGKILL
+
+
+def test_verification_image_is_pinned_and_rechecked_after_a_worker_restart(monkeypatch):
+    ids = iter(["sha256:" + "a" * 64, "sha256:" + "b" * 64])
+
+    def inspect(argv, timeout, cancelled, **kwargs):
+        assert argv == ["docker", "image", "inspect", "--format={{.Id}}", "project:verified"]
+        return subprocess.CompletedProcess(argv, 0, (next(ids) + "\n").encode(), b"")
+
+    monkeypatch.setattr(worker, "run_process", inspect)
+    first = worker.DockerRunner("project:verified")
+    assert first.pin_image(lambda: False) == first.pin_image(lambda: False) == "sha256:" + "a" * 64
+    assert first.image == "sha256:" + "a" * 64
+    assert worker.DockerRunner("project:verified").pin_image(lambda: False) == "sha256:" + "b" * 64

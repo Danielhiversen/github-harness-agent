@@ -22,7 +22,7 @@ Use a JSON spec following this structure, with absolute paths to executables ava
       "repository": "example/project",
       "checkout": "/opt/replay/frozen-project",
       "base_sha": "FULL_COMMIT_SHA",
-      "instructions": "Original issue and repository instructions",
+      "instructions": "Original issue title\n\nOriginal issue and repository instructions",
       "worker_image": "project-replay-image",
       "checks": [["python", "-m", "unittest", "discover"]],
       "seed": 42,
@@ -31,6 +31,8 @@ Use a JSON spec following this structure, with absolute paths to executables ava
   }]
 }
 ```
+
+The built-in adapters resolve issue references against `base_sha` and give the model the same source excerpts it would receive on assignment. They use the first line of `instructions` as the issue title. For a structured frozen case, provide `title`, `body`, `labels`, and `repository_guide`. Record the repository’s `bug_label`, `regression_runner`, and `verification_image` when configured so the replay uses the same first-PR requirements and test tools.
 
 Run the commands from the installed controller environment.
 

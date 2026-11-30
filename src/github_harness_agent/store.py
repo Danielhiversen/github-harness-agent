@@ -7,6 +7,7 @@ import uuid
 from contextlib import contextmanager
 
 from .activity import ACTIVITY_TABLE, USAGE_TABLE, token_counts
+from .first_pr import has_bug_label
 
 
 class LeaseLost(RuntimeError):
@@ -147,7 +148,16 @@ class Store:
                         (repo, issue, generation),
                     )
 
-    def refresh_issue(self, repo, issue, current):
+    def waiting_issue_question(self, repo, issue):
+        with self.tx() as db:
+            row = db.execute(
+                """SELECT json_extract(data,'$.issue_question') FROM tasks
+                   WHERE repo=? AND kind='issue' AND issue=? AND state='waiting'""",
+                (repo, issue),
+            ).fetchone()
+            return json.loads(row[0]) if row and row[0] else None
+
+    def refresh_issue(self, repo, issue, current, *, answer=None, bug_label="bug"):
         """Fence stale leases and keep only reusable, unverified draft work after edits."""
         with self.tx() as db:
             row = db.execute(
@@ -158,15 +168,37 @@ class Store:
                 return False
             data = json.loads(row["data"])
             title, body = current["title"], current.get("body") or ""
-            if (data.get("title"), data.get("body", "")) == (title, body):
+            edited = (data.get("title"), data.get("body", "")) != (title, body)
+            bug_labeled = has_bug_label(current.get("labels", ()), bug_label)
+            label_changed = bug_labeled != data.get("bug_labeled", False)
+            question = data.get("issue_question")
+            if question and row["state"] == "paused" and data.get("pause_reason") == "manual fence":
+                return False
+            if answer and (
+                row["state"] != "waiting" or not question or answer["key"] != question["key"]
+            ):
+                return False
+            if not edited and not answer and (not label_changed or question):
                 return False
             # Published pull flows retain their journal and continue normal review handling.
             if data.get("pull") or data.get("stage") != "implement":
                 return False
-            data["issue_revision_previous"] = {
-                "title": data.get("title", ""),
-                "body": data.get("body", ""),
-            }
+            if edited:
+                data["issue_revision_previous"] = {
+                    "title": data.get("title", ""),
+                    "body": data.get("body", ""),
+                }
+            if question:
+                exchange = {
+                    "question": question["text"],
+                    "answer": "See the updated issue requirements.",
+                }
+                if answer:
+                    exchange.update(
+                        answer=answer["body"], author=answer["author"], comment_id=answer["id"]
+                    )
+                data.setdefault("issue_clarifications", []).append(exchange)
+                del data["issue_question"]
             prepared = data.pop("prepared", None)
             if prepared and prepared.get("sync"):
                 sync = prepared["sync"]
@@ -194,9 +226,10 @@ class Store:
                 "retry_at",
                 "provider_retry_count",
                 "provider_failures",
+                "consecutive_failures",
             ):
                 data.pop(key, None)
-            data.update(title=title, body=body)
+            data.update(title=title, body=body, bug_labeled=bug_labeled)
             db.execute(
                 """UPDATE tasks SET data=?,state='queued',token=NULL,expires=0,
                    generation=generation+1,due=?,attempts=0
@@ -421,7 +454,7 @@ class Store:
             db.execute(
                 """UPDATE tasks SET generation=generation+1,token=NULL,state='paused',
                    data=json_set(data,'$.pause_reason','manual fence')
-                   WHERE state IN ('running','queued') OR ("""
+                   WHERE state IN ('running','queued','waiting') OR ("""
                 + _LEGACY_PROVIDER_PAUSE
                 + ")",
                 (PROVIDER_EXHAUSTED,),

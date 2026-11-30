@@ -41,8 +41,8 @@ def _check_feedback(task, failure):
     return check_failure_summary(task, failure.checks)
 
 
-def _base_guidance(task):
-    return "\n\n".join(filter(None, (BASE_GUIDANCE, task.repository_guidance)))
+def base_guidance(repository_guidance):
+    return "\n\n".join(filter(None, (BASE_GUIDANCE, repository_guidance)))
 
 
 def _retain_best_review_draft(task, budget, base_score, repair_score, repair):
@@ -70,7 +70,7 @@ def verify_review_repair(executor, task, archive, budget):
     solved = solve(executor, task, archive, budget, HARNESS2_REVISION)
     if solved is not None:
         return solved
-    guidance = _base_guidance(task)
+    guidance = base_guidance(task.repository_guidance)
     prompt = f"{SYSTEM_PROMPT}\n\n{guidance}"
     if task.review_recovery and task.review_recovery.test_only:
         prompt += "\n\nAdd only new test files. Keep production code and existing tests unchanged."
@@ -208,7 +208,7 @@ def refine(executor, task, archive, budget):
         reject_empty_always_on=True,
     )
     channel = ChannelSpec("opencode", "gateway/routed")
-    initial = {PROMPT_FILE: _base_guidance(task)}
+    initial = {PROMPT_FILE: base_guidance(task.repository_guidance)}
 
     class Adapter:
         def __init__(self, root):

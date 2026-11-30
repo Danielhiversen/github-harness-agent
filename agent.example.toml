@@ -10,6 +10,8 @@ base = "main"
 # assignee = "assignable-account"  # Defaults to bot_login; may differ from App author.
 # Optional extra gate; assignment to the selected account is always required.
 # label = "agent:ready"
+# Label that selects regression proof for a bug, independently of assignment.
+# bug_label = "bug"
 branch_prefix = "agent/"
 worker_image = "your-tested-worker-image"
 # verification_image = "your-trusted-verification-image"
@@ -18,5 +20,7 @@ model_requests = 40
 # rollout_requests = 8  # Requires verification_image
 commands = 64
 checks = [["python", "-m", "unittest", "discover"]]
+# Optional trusted focused test adapter, passed REPORT_PATH followed by TEST_PATHS.
+# regression_runner = ["/opt/review-checks/regression-report"]
 # Additional operator-owned acceptance checks for a particular PR.
 # pull_checks."42" = [["python", "-m", "pytest", "/opt/review-checks/test_contract.py"]]

@@ -5,6 +5,7 @@ import re
 import xml.etree.ElementTree as ET
 from collections.abc import Iterable, Mapping
 from pathlib import PurePosixPath
+from urllib.parse import quote
 
 
 def failing_pytest_nodes(output: str) -> list[str]:
@@ -235,6 +236,103 @@ sys.exit(0 if result.wasSuccessful() and result.testsRun else 1)
 """
 
 
+_NODE_TEST_SUFFIXES = (".test.js", ".test.ts", ".spec.js", ".spec.ts")
+_NODE_REPORTER = """import { relative } from 'node:path';
+function attribute(text) {
+  return text.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;');
+}
+export default async function* (events) {
+  yield '<testsuite>';
+  for await (const {type, data} of events) {
+    if (type !== 'test:pass' && type !== 'test:fail') continue;
+    if (!data.file || !data.name || data.details?.type === 'suite') continue;
+    const file = relative(process.cwd(), data.file);
+    if (data.name === data.file || data.name === file) continue;
+    let result = '';
+    if (data.skip || data.todo) {
+      result = '<skipped/>';
+    } else if (type === 'test:fail') {
+      const error = data.details?.error;
+      const assertion = error?.failureType === 'testCodeFailure' && error.cause?.code === 'ERR_ASSERTION';
+      result = assertion ? '<failure message="AssertionError"/>' : '<error/>';
+    }
+    yield '<testcase classname="' + attribute(file) + '" name="' + attribute(data.name) +
+      '">' + result + '</testcase>';
+  }
+  yield '</testsuite>';
+}
+"""
+_NODE_REPORTER_ARG = "--test-reporter=data:text/javascript," + quote(_NODE_REPORTER, safe="")
+
+
+_NODE_RUNTIME_ARGUMENTS = {
+    "-r", "--require", "--import", "--loader", "--experimental-loader",
+    "-C", "--conditions", "--experimental-default-type",
+}
+_NODE_RUNTIME_FLAGS = {
+    "--experimental-strip-types", "--no-experimental-strip-types", "--strip-types", "--no-strip-types",
+    "--experimental-transform-types", "--no-experimental-transform-types", "--enable-source-maps",
+}
+_NODE_TEST_ARGUMENTS = {
+    "--test-reporter", "--test-reporter-destination", "--test-name-pattern", "--test-skip-pattern",
+    "--test-concurrency", "--test-timeout", "--test-shard", "--test-isolation",
+    "--test-coverage-include", "--test-coverage-exclude",
+}
+
+
+def _node_test_launcher(checks):
+    for command in checks:
+        if not command or PurePosixPath(command[0]).name != "node":
+            continue
+        prefix = [command[0]]
+        arguments = iter(command[1:])
+        test = False
+        for argument in arguments:
+            flag, equals, _ = argument.partition("=")
+            if argument == "--" or not flag.startswith("-"):
+                break
+            if argument == "--test":
+                test = True
+            elif flag in _NODE_RUNTIME_ARGUMENTS or flag in _NODE_TEST_ARGUMENTS:
+                value = None if equals else next(arguments, None)
+                if not equals and value is None:
+                    test = False
+                    break
+                if flag in _NODE_RUNTIME_ARGUMENTS:
+                    prefix.append(argument)
+                    if value is not None:
+                        prefix.append(value)
+            elif argument in _NODE_RUNTIME_FLAGS:
+                prefix.append(argument)
+            elif not (flag.startswith("--test-") or flag in {"--no-warnings", "--experimental-test-coverage"}):
+                # Unknown Node modes can execute a script instead of starting node:test.
+                test = False
+                break
+        if test:
+            return tuple(prefix)
+    return None
+
+
+def first_pr_test_runner(checks, configured_runner=()) -> bool:
+    if not isinstance(configured_runner, (tuple, list)) or not all(
+        isinstance(arg, str) and arg.strip() and "\0" not in arg for arg in configured_runner
+    ):
+        raise ValueError("regression_runner must be a list of nonempty command arguments")
+    checks = tuple(map(tuple, checks))
+    return bool(configured_runner or _node_test_launcher(checks) or focused_python_tests(checks, ("test_case.py",)))
+
+
+def focused_first_pr_tests(checks, selectors, report, runner):
+    if runner:
+        return (*runner, report, *selectors)
+    if all(path.endswith(".py") for path in selectors):
+        return focused_python_tests(checks, selectors, report, verbose=True)
+    node = _node_test_launcher(checks)
+    if node and all(path.endswith(_NODE_TEST_SUFFIXES) for path in selectors):
+        return (*node, "--test", _NODE_REPORTER_ARG, f"--test-reporter-destination={report}", "--", *selectors)
+    return None
+
+
 def focused_python_tests(checks, selectors, report=None, *, verbose=False):
     command = focused_pytest(checks, selectors, report, verbose=verbose)
     if command:
@@ -302,6 +400,8 @@ def validation_label(command):
     """Keep the harness's reporting script out of public check descriptions."""
     if _UNITTEST_REPORT in command:
         return "unittest (focused regression coverage)"
+    if _NODE_REPORTER_ARG in command:
+        return "node --test (focused regression coverage)"
     return " ".join(command)
 
 
@@ -393,7 +493,7 @@ def has_runnable_test(path: str, source: bytes, *, declarations_only=False) -> b
     """Check declarations before running the project's verification commands."""
     if path.endswith("_test.go"):
         return bool(re.search(rb"(?m)^\s*func\s+Test[A-Z0-9_]\w*\s*\(", source))
-    if path.endswith((".test.js", ".test.ts", ".spec.js", ".spec.ts")):
+    if path.endswith(_NODE_TEST_SUFFIXES):
         return bool(re.search(rb"(?m)^\s*(?:test|it)(?:\.(?:each|only))?\s*\(", source))
     try:
         tree = ast.parse(source)

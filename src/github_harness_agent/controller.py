@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 from threading import Lock
+from uuid import uuid4
 
 from .activity import EMPTY_ATTEMPTS_BEFORE_FOCUSED_RETRY
 from .check_artifacts import check_label
@@ -20,9 +21,13 @@ from .executor import (
     NeedsClarification,
     ReviewRoundExhausted,
     TaskSnapshot,
+    _ProtectedPatchError,
     is_review_round_record,
 )
 from .intake import adoptable_pull, eligible, maintainer
+from .harness2_adapter import base_guidance
+from .issue_context import issue_source_context
+from .issue_clarification import post_question
 from .publish import (
     BranchUpdate,
     ClosedPull,
@@ -49,16 +54,21 @@ from .reviews import (
     recover_legacy_review_reply,
     reply_to_review,
 )
-from .first_pr import pull_summary, reproducible_bug
+from .first_pr import FIRST_PR_REGRESSION_INSTRUCTIONS, pull_summary, reproducible_bug
 from .test_updates import (
     authorized_regression_request,
     authorized_test_update,
-    focused_python_tests,
+    first_pr_test_runner,
     requests_new_tests,
     validation_label,
 )
 from .store import LeaseLost
+from .worker import DockerRunner
 from .task_context import build_task_context, github_history, review_source_context
+
+
+class _ReviewChanged(RuntimeError):
+    """The selected review revision is no longer actionable."""
 
 
 def _log_candidate_rejection(job, error, parent):
@@ -218,6 +228,23 @@ def draft_scope(job, stage, origin, target, config):
         config.get("checks", ()),
     ]
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest(), reviews
+
+
+def base_draft(parent, patch, config):
+    if config.get("backend", "plain") == "plain":
+        return DraftCheckpoint("plain/coding", parent, patch)
+    return DraftCheckpoint(
+        "harness2/base", parent, patch, guidance=base_guidance(config.get("reviewed_guidance", ""))
+    )
+
+
+def prepared_draft(seed, scope, config):
+    draft = base_draft(seed["parent"], base64.b64decode(seed["patch"], validate=True), config)
+    return {
+        **{name: value for name, value in seed.items() if name != "patch"},
+        "scope": scope,
+        "drafts": {draft.key: draft.to_data()},
+    }
 
 
 def restore_drafts(api, checkout, repo, origin, parent, scope, envelope):
@@ -410,7 +437,7 @@ class Controller:
                 if not eligible(api, repo, current, cfg.get("assignee") or self.bot_login, label):
                     store.cancel(repo, issue)
                     raise LeaseLost()
-                if store.refresh_issue(repo, issue, current):
+                if store.refresh_issue(repo, issue, current, bug_label=cfg.get("bug_label", "bug")):
                     raise LeaseLost("Issue requirements changed; refreshed work is queued")
             store.check(job)
 
@@ -424,12 +451,33 @@ class Controller:
         authorize()
         journal = Journal(data, lambda: store.save(job))
         publisher = Publisher(api, journal, authorize)
+
+        def wait_for_issue_answer():
+            authorize()
+            question = data["issue_question"]
+            if cfg.get("mode", "shadow") == "shadow":
+                store.save(job, "shadow_complete")
+                return
+            question["comment_id"] = post_question(
+                api, journal, authorize, repo, issue, question, self.bot_login
+            )
+            store.save(job, "waiting")
+
+        if data.get("issue_question"):
+            wait_for_issue_answer()
+            return
         stage = data["stage"]
         resumed_repair = stage == "repair"
         if adopted and (stage == "implement" or data["pull"] != issue):
             raise ValueError("adopted jobs can only review their existing pull request")
         origin = None
         instructions = f"{data['title']}\n\n{data['body']}"
+        if stage == "implement" and data.get("issue_clarifications"):
+            exchanges = "\n\n".join(
+                f"Question: {entry['question']}\nAnswer: {entry['answer']}"
+                for entry in reversed(data["issue_clarifications"])
+            )
+            instructions = f"Clarifications on this issue (newest first):\n{exchanges}\n\n{instructions}"
         if previous := data.get("issue_revision_previous"):
             instructions += (
                 "\n\nThe issue requirements changed. Reassess any saved draft against the current "
@@ -440,6 +488,14 @@ class Controller:
         checks = tuple(tuple(check) for check in cfg["checks"])
         if not checks:
             raise ValueError("Configure at least one trusted check")
+        verification_policy = {
+            "checks": [list(command) for command in checks],
+            "pull_checks": pull_checks,
+            "image": cfg.get("verification_image", cfg.get("worker_image")),
+            "runtime": cfg.get("worker_runtime", "runsc"),
+            "protected_paths": list(cfg.get("protected_paths", ())),
+            "regression_runner": list(cfg.get("regression_runner", ())),
+        }
 
         def review_batch():
             try:
@@ -591,6 +647,9 @@ class Controller:
             origin = data["review_head"]
 
         if stage not in {"reply", "question"}:
+            verifier = getattr(self.executor, "verification_runner", None)
+            if isinstance(verifier, DockerRunner):
+                verification_policy["image_id"] = verifier.pin_image(cancelled)
             with tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp)
                 git(path, "init", "-q", "--template=")
@@ -661,6 +720,9 @@ class Controller:
                         previous_failure=previous or "",
                         extra_evidence=format_ci_feedback(data.get("ci_feedback", ())),
                         history=github_history(api, repo, issue, pull, feedback),
+                        issue_source=issue_source_context(
+                            path, parent, f"{data['title']}\n\n{data['body']}"
+                        ) if stage == "implement" else None,
                         source_context=review_source_context(
                             feedback,
                             lambda name: review_source(path, parent, name),
@@ -686,8 +748,8 @@ class Controller:
 
                 first_pr_regression = (
                     stage == "implement"
-                    and bool(focused_python_tests(checks, ("test_regression.py",)))
-                    and reproducible_bug(data["title"], data["body"])
+                    and first_pr_test_runner(checks, cfg.get("regression_runner", ()))
+                    and (data.get("bug_labeled") or reproducible_bug(data["title"], data["body"]))
                 )
                 try:
                     regression_base, regression_edit_path = (
@@ -701,26 +763,9 @@ class Controller:
                     raise ExecutionError(str(error)) from error
                 if first_pr_regression:
                     regression_base = parent
-                    instructions += (
-                        "\n\nAdd a new runnable regression test using the configured Python test framework reproducing the reported bug. "
-                        "It must pass with the fix and fail by assertion against the pinned baseline using the same public APIs."
-                    )
+                    instructions += FIRST_PR_REGRESSION_INSTRUCTIONS
                 if regression_base and target.repo.casefold() != repo.casefold():
                     raise ExecutionError("Regression verification requires a same-repository ancestor")
-
-                if (
-                    prepared is not None
-                    and (
-                        (needs_new_tests() and not prepared.get("verified_new_tests"))
-                        or prepared.get("pull_checks", []) != pull_checks
-                        or prepared.get("regression_base") != regression_base
-                        or prepared.get("regression_edit_path") != regression_edit_path
-                    )
-                    and publisher.branch_head(repo, branch) == origin
-                ):
-                    data.pop("prepared")
-                    store.save(job, "queued")
-                    return
 
                 if "prepared" not in data:
                     if stage == "repair":
@@ -835,33 +880,14 @@ class Controller:
                         ) or last_round.get("candidate", {}).get("route")
                     scope, review_keys = draft_scope(job, stage, origin, target, cfg)
                     existing = data.get("draft_checkpoints", {})
-                    if stage == "implement" and (
-                        seed := data.get("revision_prepared_draft")
-                    ):
-                        keys = (
-                            ("plain/coding",)
-                            if cfg.get("backend", "plain") == "plain"
-                            else ("harness2/base",)
-                        )
-                        existing = {
-                            **seed,
-                            "scope": scope,
-                            "drafts": {
-                                key: DraftCheckpoint(
-                                    key,
-                                    seed["parent"],
-                                    base64.b64decode(seed["patch"], validate=True),
-                                ).to_data()
-                                for key in keys
-                            },
-                        }
+                    if stage == "implement" and (seed := data.get("revision_prepared_draft")):
+                        existing = prepared_draft(seed, scope, cfg)
                         data["draft_checkpoints"] = existing
                         data.pop("revision_prepared_draft")
                         store.save(job)
-                    elif stage == "implement" and existing.get("requirements_changed"):
-                        existing["scope"] = scope
-                        existing.pop("requirements_changed")
-                        store.save(job)
+                    resumed_issue = stage == "implement" and existing.get("requirements_changed")
+                    if resumed_issue:
+                        existing = {**existing, "scope": scope}
                     if existing and existing.get("scope") != scope:
                         data.pop("draft_checkpoints")
                         store.save(job)
@@ -876,6 +902,21 @@ class Controller:
                         raise RebaseConflict(
                             f"{error}. The previous draft was retired. Use resume to start from the current checkout."
                         ) from error
+                    if resumed_issue:
+                        # A composed implementation may have progressed beyond its base draft.
+                        # Reuse one patch under fresh guidance after validating its old slot and SHA.
+                        slots = (
+                            ("harness2/c1", "harness2/base")
+                            if cfg.get("backend") == "harness2" else ("plain/coding",)
+                        )
+                        reusable = next((
+                            checkpoints[slot] for slot in slots
+                            if slot in checkpoints and checkpoints[slot].patch
+                        ), None)
+                        checkpoints = {}
+                        if reusable:
+                            draft = base_draft(parent, reusable.patch, cfg)
+                            checkpoints[draft.key] = draft
                     saved = {
                         "scope": scope,
                         "head": origin,
@@ -898,6 +939,9 @@ class Controller:
                     )
                     if solver_recovery is not None:
                         saved["solver_recovery"] = solver_recovery.to_data()
+                    if resumed_issue:
+                        data["draft_checkpoints"] = saved
+                        store.save(job)
                     checkpoint_lock = Lock()
                     retry_offset = data.get("provider_retry_count", 0)
                     if (
@@ -1019,6 +1063,7 @@ class Controller:
                         if stage == "repair"
                         else None,
                         first_pr_regression=first_pr_regression,
+                        regression_runner=tuple(cfg.get("regression_runner", ())),
                         regression_base=regression_base,
                         regression_edit_path=regression_edit_path,
                         regression_head=origin if regression_edit_path else None,
@@ -1117,8 +1162,11 @@ class Controller:
                         store.save(job, "queued")
                         return
                     except NeedsClarification as err:
-                        if stage != "repair":
-                            raise
+                        if stage == "implement":
+                            data["issue_question"] = {"key": uuid4().hex, "text": str(err)}
+                            store.save(job)
+                            wait_for_issue_answer()
+                            return
                         if cfg.get("mode", "shadow") == "shadow":
                             data.pop("draft_checkpoints", None)
                             store.save(job, "shadow_complete")
@@ -1167,6 +1215,7 @@ class Controller:
                         ),
                         "usage": result.usage,
                         "verified_new_tests": task.require_new_tests,
+                        "verification_policy": verification_policy,
                         "pull_checks": pull_checks,
                         "review_keys": [
                             item["key"] for item in data.get("feedback", ())
@@ -1212,17 +1261,25 @@ class Controller:
                         data["stage"] = "watch"
                     store.save(job, "queued")
                     return
-                if latest != target and published_head != prepared["sha"]:
+                must_rebase = latest != target and published_head != prepared["sha"]
+                policy_changed = (
+                    prepared.get("verification_policy") != verification_policy
+                    or (needs_new_tests() and not prepared.get("verified_new_tests"))
+                    or prepared.get("regression_base") != regression_base
+                    or prepared.get("regression_edit_path") != regression_edit_path
+                )
+                if must_rebase or policy_changed:
+                    patch = base64.b64decode(prepared["patch"], validate=True)
+                if must_rebase:
                     if regression_base and latest.repo.casefold() != repo.casefold():
                         raise RebaseConflict("Regression verification requires a same-repository ancestor")
                     parent = branch_parent(
                         api, path, repo, origin, latest, identity, previous_base
                     )
-                    patch = transplant_patch(
-                        path, parent, base64.b64decode(prepared["patch"])
-                    )
+                    patch = transplant_patch(path, parent, patch)
                     if first_pr_regression:
                         regression_base = parent
+                if must_rebase or policy_changed:
                     context = current_context()
                     verify_task = TaskSnapshot(
                         repo,
@@ -1234,14 +1291,15 @@ class Controller:
                         test_update=current_test_update(),
                         require_new_tests=needs_new_tests(),
                         pull_checks=tuple(map(tuple, pull_checks)),
-                        verify_base_first=bool(regression_base),
+                        verify_base_first=bool(regression_base or stage == "repair"),
                         first_pr_regression=first_pr_regression,
+                        regression_runner=tuple(cfg.get("regression_runner", ())),
                         regression_base=regression_base,
                         regression_edit_path=regression_edit_path,
                         regression_head=origin if regression_edit_path else None,
                     )
 
-                    proof = prepared.get("regression_counterexample")
+                    proof = prepared.get("regression_counterexample") if regression_edit_path else None
                     verification_options = {}
                     if proof is not None:
                         verification_options["regression_counterexample"] = (
@@ -1260,32 +1318,52 @@ class Controller:
                         finding = data.get("finding_progress")
                         if finding and prepared.get("review_keys") == [finding["key"]]:
                             finding["last_verification"] = "failed"
+                        if policy_changed and not must_rebase:
+                            if published_head != prepared["sha"] and prepared.get("sync"):
+                                if isinstance(error, _ProtectedPatchError):
+                                    data.pop("draft_checkpoints", None)
+                                else:
+                                    scope, review_keys = draft_scope(job, stage, origin, target, cfg)
+                                    seed = {
+                                        **prepared["sync"], "head": origin, "patch": prepared["patch"],
+                                        "reviews": review_keys,
+                                        "ci_keys": [item["key"] for item in data.get("ci_feedback", ())],
+                                    }
+                                    data["draft_checkpoints"] = prepared_draft(seed, scope, cfg)
+                                del data["prepared"]
+                                data["last_error"] = "Saved patch failed the current verification policy: " + str(error)[:800]
+                                store.save(job, "queued")
+                                return
+                            raise RebaseConflict("saved patch failed the current verification policy") from error
                         raise RebaseConflict(
                             "required verification failed after rebasing"
                         ) from error
-                    target = latest
-                    prepared.update(
-                        verified_commit(
-                            path,
-                            parent,
-                            verified.patch,
-                            issue,
-                            verified.checks,
-                            origin,
-                            target,
-                            identity,
-                            previous_base,
-                            adopted=adopted,
+                    if must_rebase:
+                        target = latest
+                        prepared.update(
+                            verified_commit(
+                                path, parent, verified.patch, issue, verified.checks,
+                                origin, target, identity, previous_base, adopted=adopted,
+                            )
                         )
-                    )
+                    else:
+                        # Rechecking the same bytes preserves the commit and its journaled writes.
+                        if verified.patch != patch:
+                            raise ExecutionError("Verification returned a different saved patch")
+                        prepared["checks"] = [
+                            validation_label(c.command) + f" (exit {c.returncode})" for c in verified.checks
+                        ]
+                    prepared["verification_policy"] = verification_policy
+                    prepared["pull_checks"] = pull_checks
+                    prepared["verified_new_tests"] = needs_new_tests()
+                    prepared["regression_base"] = regression_base
+                    prepared["regression_edit_path"] = regression_edit_path
                     prepared["review_changes"] = review_change_evidence(verified.patch)
                     prepared["summary"] = pull_summary(
                         data["title"],
                         verified.patch,
                         [dataclasses.asdict(check) for check in verified.checks],
                     )
-                    if first_pr_regression:
-                        prepared["regression_base"] = parent
                     store.save(job)
                 patch = base64.b64decode(prepared["patch"])
                 git(path, "read-tree", parent)
@@ -1331,6 +1409,14 @@ class Controller:
                     )
                     data.update(pull=published.number, stage="watch")
                 else:
+                    def require_current_feedback():
+                        batch = review_batch()
+                        if batch.head != origin:
+                            raise TargetMoved("pull request head changed before pushing review repair")
+                        current_keys = {item.key for item in batch.items}
+                        if any(item["key"] not in current_keys for item in data["feedback"]):
+                            raise _ReviewChanged("selected review feedback changed before push")
+
                     try:
                         publisher.advance(
                             BranchUpdate(
@@ -1342,9 +1428,10 @@ class Controller:
                                 pull=data["pull"],
                                 target=target,
                                 verified_parent=parent,
-                            )
+                            ),
+                            before_write=require_current_feedback if data["feedback"] else None,
                         )
-                    except StaleHead:
+                    except (StaleHead, _ReviewChanged):
                         del data["prepared"]
                         data["stage"] = "watch"
                         store.save(job, "queued")

@@ -38,6 +38,9 @@ from github_harness_agent.test_updates import (
             True,
         ),
         ("Add button crashes", "Clicking Add crashes the application.", True),
+        ("Saving an order creates two invoices", "Click Save once. Expected one invoice. Two invoices appear.", True),
+        ("Add export formats", "There are two formats. Expected delivery next month.", False),
+        ("Order total", "### Issue type\nBug report\n\n### Details\nDuplicate invoices", True),
     ],
 )
 def test_selects_observable_bugs(title, body, expected):
