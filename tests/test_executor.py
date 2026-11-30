@@ -529,9 +529,60 @@ class EditGateway(ScriptedGateway):
         return reply
 
 
+@pytest.mark.parametrize("outcome", ["edit", "blocker", "ignore"])
+def test_localized_review_requires_edit_or_blocker_after_three_inspection_turns(fixture, outcome):
+    from github_harness_agent.executor import AttemptRejected
+
+    task, source, runner = fixture
+    task = replace(task, verify_base_first=True, inline_review_threads=1)
+
+    class LocalizedGateway(ScriptedGateway):
+        def complete(self, *, tools, messages, **kwargs):
+            response = super().complete(tools=tools, messages=messages, **kwargs)
+            turn = len(self.roles)
+            names = {tool["function"]["name"] for tool in tools}
+            if turn <= 3 or outcome == "ignore":
+                assert names == ({"run", "edit_file"} if turn <= 3 else {"edit_file"})
+                response.tool_calls = ({
+                    "id": str(turn), "type": "function",
+                    "function": {"name": "run", "arguments": json.dumps({"argv": [sys.executable, "-c", "print('read')"]})},
+                },)
+            elif turn == 4:
+                assert names == {"edit_file"}
+                assert "clarification" in messages[0]["content"]
+                if outcome == "blocker":
+                    response.content = '{"clarification":"Which region key should be used?"}'
+                else:
+                    response.tool_calls = ({
+                        "id": str(turn), "type": "function",
+                        "function": {"name": "edit_file", "arguments": json.dumps(
+                            {"path": "number.txt", "old_text": "3", "new_text": "4"}
+                        )},
+                    },)
+            return response
+
+    gateway = LocalizedGateway(None)
+    executor = PlainExecutor(runner, gateway)
+    if outcome == "blocker":
+        with pytest.raises(NeedsClarification, match="Which region key"):
+            executor.execute(task, source)
+        assert len(gateway.roles) == 4
+    elif outcome == "ignore":
+        with pytest.raises(AttemptRejected, match="focused edit or clarification"):
+            executor.execute(task, source)
+        assert len(gateway.roles) == 5
+    else:
+        result = executor.execute(task, source)
+        assert b"+4\n" in result.patch
+        assert len(gateway.roles) == 5
+
+
 def test_exact_edit_retries_then_checkpoints_and_verifies(fixture):
+    from collections import Counter
+
     task, source, runner = fixture
     receipts = []
+    counts = Counter()
     gateway = EditGateway(
         [
             {"path": "../source/number.txt", "old_text": "3", "new_text": "4"},
@@ -545,8 +596,9 @@ def test_exact_edit_retries_then_checkpoints_and_verifies(fixture):
         ],
     )
     result = PlainExecutor(runner, gateway).execute(
-        replace(task, save_checkpoint=receipts.append), source
+        replace(task, save_checkpoint=receipts.append, observe_rollout=counts.update), source
     )
+    assert counts == {"model_turns": len(gateway.roles), "accepted_edits": 2, "rejected_edits": 2}
     assert b"-3\n+4\n" in result.patch
     assert b"test_regression.py" in result.patch
     assert receipts[-1].patch == result.patch
@@ -734,7 +786,8 @@ def with_resumed_number_edit(task):
     ("limit", "threads", "edit_turn", "resumed", "model_limit", "expected_turns"),
     [
         (None, 4, None, False, 40, 12),
-        (None, 1, 12, False, 40, 12),
+        (None, 0, 12, False, 40, 12),
+        (None, 1, 5, False, 40, 12),
         (None, 4, 12, False, 40, 20),
         (None, 4, 12, False, 14, 14),
         (None, 4, None, True, 40, 12),

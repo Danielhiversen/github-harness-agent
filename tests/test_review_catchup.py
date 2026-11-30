@@ -4,6 +4,7 @@ import json
 import pytest
 
 from github_harness_agent import controller
+from github_harness_agent.checkpoint import DraftCheckpoint
 from github_harness_agent.controller import Controller, draft_scope, git
 from github_harness_agent.rebase import TargetBase
 from github_harness_agent.reviews import Feedback, ReviewBatch
@@ -12,12 +13,17 @@ from github_harness_agent.store import Store
 from test_intake import pull
 
 
-@pytest.mark.parametrize("scenario", ["unchanged", "new-feedback", "moved-head"])
+@pytest.mark.parametrize("scenario", [
+    "unchanged", "new-feedback", "moved-head", "late-inline", "late-inline-with-draft",
+    "late-inline-legacy-draft",
+])
 def test_resumed_unprepared_repair_refreshes_feedback_and_fences_changed_draft_scope(
     tmp_path, monkeypatch, scenario
 ):
     changed = scenario == "new-feedback"
     moved = scenario == "moved-head"
+    late_inline = scenario.startswith("late-inline")
+    has_patch = scenario in {"late-inline-with-draft", "late-inline-legacy-draft"}
     source = tmp_path / "source"
     source.mkdir()
     git(source, "init", "-q")
@@ -46,6 +52,13 @@ def test_resumed_unprepared_repair_refreshes_feedback_and_fences_changed_draft_s
     closed = Feedback("closed", "thread-3", 3, "Already resolved.", "maintainer")
     prior = (retained, closed) if changed else (retained,)
     active = (retained, new) if changed else prior
+    if late_inline:
+        retained = Feedback("review:42:digest", "review:42", None, "Permission denial persists.", "maintainer")
+        new = Feedback("comment:45:digest", "inline", 45, "Please add a regression test.",
+                       "maintainer", path="value", line=1, parent_review="review:42",
+                       review_context=retained.body)
+        prior = (retained,)
+        active = (new, retained)
     config = {"mode": "shadow", "checks": [["test"]]}
     store = Store(tmp_path / "job.db")
     data = {
@@ -80,6 +93,13 @@ def test_resumed_unprepared_repair_refreshes_feedback_and_fences_changed_draft_s
         "drafts": {},
         "reviews": keys,
     }
+    if late_inline and scenario != "late-inline-legacy-draft":
+        data.update(active_review_key=retained.key, deferred_review_keys=[])
+    if has_patch:
+        draft = DraftCheckpoint("plain/coding", head, b"saved candidate")
+        data["draft_checkpoints"]["drafts"][draft.key] = draft.to_data()
+    elif late_inline:
+        data["draft_checkpoints"]["solver_recovery"] = {"identity": "old", "goals": []}
     store.adopt_pull(repo, 19, data, "agent/")
 
     class API:
@@ -99,10 +119,16 @@ def test_resumed_unprepared_repair_refreshes_feedback_and_fences_changed_draft_s
     class Executor:
         def execute(self, task, path, *, cancelled):
             assert not moved
-            assert "Still outstanding." in task.instructions
+            if late_inline:
+                assert "Permission denial persists." in task.instructions
+                assert task.require_new_tests is not has_patch
+                assert task.inline_review_threads == int(not has_patch)
+                assert bool(task.checkpoints) == has_patch
+            else:
+                assert "Still outstanding." in task.instructions
             assert "Already resolved." not in task.instructions
             assert "Arrived after the previous batch." not in task.instructions
-            assert (task.checkpoint_scope != scope) == changed
+            assert (task.checkpoint_scope != scope) == (changed or (late_inline and not has_patch))
             raise AtExecutor
 
     monkeypatch.setattr(
@@ -123,6 +149,15 @@ def test_resumed_unprepared_repair_refreshes_feedback_and_fences_changed_draft_s
         assert row["state"] == "paused"
         assert saved["stage"] == "watch"
         assert saved["retired_draft_checkpoints"]["head"] == head
+        return
+    if late_inline:
+        selected, deferred = (retained, new) if has_patch else (new, retained)
+        assert saved["active_review_key"] == selected.key
+        assert [item["key"] for item in saved["feedback"]] == [selected.key]
+        assert saved["deferred_review_keys"] == [deferred.key]
+        # A second lease reconstructs the same request and all remaining work.
+        assert controller._resume_review_items(saved, ReviewBatch(head, active)) == (selected,)
+        assert saved["deferred_review_keys"] == [deferred.key]
         return
     assert [item["key"] for item in saved["feedback"]] == [retained.key]
     assert saved["deferred_review_keys"] == ([new.key] if changed else [])

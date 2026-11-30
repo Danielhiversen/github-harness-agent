@@ -419,6 +419,7 @@ def test_issue_and_review_update_the_same_pull(tmp_path, monkeypatch, scenario, 
             stored = conn.execute("SELECT data,state FROM tasks").fetchone()
         assert stored["state"] == "paused"
         assert json.loads(stored["data"])["pause_reason"] == "required verification failed after rebasing"
+        assert json.loads(stored["data"])["finding_progress"]["last_verification"] == "failed"
         return
     if scenario == "conflict":
         assert not replies
@@ -439,6 +440,7 @@ def test_issue_and_review_update_the_same_pull(tmp_path, monkeypatch, scenario, 
     clock[0] += 16
     retry = db.claim()
     assert retry["data"]["stage"] == "reply"
+    assert retry["data"]["finding_progress"]["last_verification"] == "passed"
     assert retry["data"]["review_outcomes"][item.key]["status"] == "addressed"
     assert retry["data"]["review_outcomes"][item.key]["commit"] == api.branch
     assert not retry["data"]["review_outcomes"][item.key].get("replied")

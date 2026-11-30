@@ -96,6 +96,7 @@ RUN_TOOL = {
 }
 REVIEW_ROLLOUT_TURNS = 12
 REVIEW_EDIT_REMINDER_TURN = 3
+LOCALIZED_EDIT_ATTEMPTS = 2
 REVIEW_EXTRA_TURNS_PER_THREAD = 3
 REVIEW_MAX_EXTRA_TURNS = 8
 
@@ -124,6 +125,18 @@ class AttemptRejected(ExecutionError):
         super().__init__(message)
         self.candidate = candidate
         self.route_trace = route_trace
+
+    @property
+    def empty_patch(self):
+        return isinstance(self.__cause__, _EmptyPatch) or str(self) in {
+            "empty patch", "Executor returned an empty patch",
+        }
+
+    @property
+    def verification_failed(self):
+        return isinstance(self, ReviewRoundExhausted) or isinstance(self.__cause__, _VerificationRejected) or any(
+            check.returncode for check in getattr(self.__cause__, "checks", ())
+        )
 
 
 class AttemptBudgetRejected(AttemptRejected, LimitExceeded):
@@ -155,6 +168,10 @@ class _CandidateOutputError(ExecutionError):
 
 
 class _PythonPatchSyntaxError(_CandidateOutputError):
+    pass
+
+
+class _EmptyPatch(_CandidateOutputError):
     pass
 
 
@@ -222,6 +239,8 @@ class TaskSnapshot:
     regression_edit_path: str | None = None
     regression_head: str | None = None
     first_pr_regression: bool = False
+    focused_review_edit: bool = False
+    observe_rollout: Callable | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -400,6 +419,8 @@ class _Budget:
                 if self.task.retry_after_provider:
                     request_options["after_provider"] = self.task.retry_after_provider
             remaining = self.remaining()
+            if self.task.observe_rollout:
+                self.task.observe_rollout(model_turns=1)
             return observed_call(
                 self.task,
                 gateway,
@@ -1177,6 +1198,23 @@ class PlainExecutor:
                 limit = min(
                     REVIEW_ROLLOUT_TURNS, max(1, budget.model_requests_remaining())
                 )
+            localized_inspection = (
+                task.verify_base_first
+                and (task.inline_review_threads == 1 or task.focused_review_edit)
+                and scoped_sources is None
+                and initial_tree == baseline
+            )
+            inspection_limit = min(
+                1 if task.focused_review_edit else REVIEW_EDIT_REMINDER_TURN,
+                max(0, (limit or REVIEW_ROLLOUT_TURNS) - 1),
+            )
+            if localized_inspection:
+                messages[0]["content"] += (
+                    f"\n\nThis is a localized review. You have at most {inspection_limit} inspection "
+                    "turns before a focused edit is required. Start with the cited source and "
+                    "read only the code needed for the requested change."
+                )
+            focused_edit_attempts = 0
             # Keep room for the existing repair candidate when a fresh base draft
             # finishes with missing tests and the shared request budget is small.
             focused_request_minimum = (
@@ -1237,11 +1275,41 @@ class PlainExecutor:
                 request_messages = messages
                 request_tools = tools
                 paced_edit = scoped_readback = False
+                focused_edit_turn = False
+                if localized_inspection and (
+                    turns >= inspection_limit or budget.model_requests_remaining() <= 1
+                ):
+                    index, tree = self._review_tree(workspace, budget, baseline, artifacts)
+                    if tree != baseline:
+                        try:
+                            self._check_draft_paths(workspace, task, budget, baseline, index=index)
+                        except (_CandidateOutputError, CommandOutputExceeded):
+                            pass
+                        else:
+                            localized_inspection = False
+                    if localized_inspection:
+                        if focused_edit_attempts >= LOCALIZED_EDIT_ATTEMPTS:
+                            break
+                        focused_edit_turn = True
                 if recovery_turn:
                     request_tools = (RECOVERY_EDIT_TOOL,)
                     request_messages = [
                         messages[0],
                         {"role": "user", "content": recovery_turn.prompt},
+                    ]
+                elif focused_edit_turn:
+                    focused_edit_attempts += 1
+                    request_tools = (EDIT_TOOL,)
+                    request_messages = [
+                        {
+                            **messages[0],
+                            "content": messages[0]["content"]
+                            + "\n\nThe inspection budget for this localized review is complete. "
+                            "Use exactly one edit_file call to make a focused change from the source "
+                            "you have inspected. If an actual blocker prevents a safe edit, return "
+                            'only {"clarification":"one specific question about the blocker"}.',
+                        },
+                        *messages[1:],
                     ]
                 elif focused_test_turn:
                     request_tools = (EDIT_TOOL,)
@@ -1377,6 +1445,8 @@ class PlainExecutor:
                 if not calls:
                     if clarification and completion.content:
                         self._check_clarification(completion.content)
+                    if focused_edit_turn:
+                        continue
                     if (paced_edit or scoped_readback) and has_model_turn():
                         continue
                     can_continue = (
@@ -1393,6 +1463,9 @@ class PlainExecutor:
                         index, tree = self._review_tree(
                             workspace, budget, baseline, artifacts
                         )
+                        if localized_inspection and tree == baseline:
+                            inspection_limit = turns
+                            continue
                         if tree == baseline and not retried_empty_finish:
                             retried_empty_finish = True
                             messages[0]["content"] += (
@@ -1431,6 +1504,19 @@ class PlainExecutor:
                 successful_text_edits = 0
                 for tool in recovery_calls if recovery_turn else calls:
                     name = tool["function"]["name"]
+                    if focused_edit_turn and (len(calls) != 1 or name != "edit_file"):
+                        if name == "edit_file":
+                            rejected_edits += 1
+                            if task.observe_rollout:
+                                task.observe_rollout(rejected_edits=1)
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tool["id"],
+                                "content": "Make one edit_file call or return a specific clarification.",
+                            }
+                        )
+                        continue
                     if focused_test_turn and name != "edit_file":
                         messages.append(
                             {
@@ -1585,8 +1671,12 @@ class PlainExecutor:
                     if is_edit:
                         if touched and returncode == 0:
                             successful_edits += 1
+                            if task.observe_rollout:
+                                task.observe_rollout(accepted_edits=1)
                         else:
                             rejected_edits += 1
+                            if task.observe_rollout:
+                                task.observe_rollout(rejected_edits=1)
                     elif name == "run":
                         run_calls += 1
                     if scoped_sources is not None:
@@ -1872,6 +1962,11 @@ class PlainExecutor:
             task.repository, task.base_sha, checkpoint_key or "-", turns,
             successful_edits, rejected_edits, run_calls, len(patch),
         )
+        if focused_edit_attempts and not patch:
+            budget.reject(
+                _EmptyPatch("Localized review requires a focused edit or clarification"),
+                last,
+            )
         return patch, "\n".join(trajectory)[-32768:], actor or last
 
     def _capture_scoped_sources(self, workspace, budget, baseline, sources, *, text_only):
@@ -2144,7 +2239,7 @@ class PlainExecutor:
     def _verify(self, task, archive, budget, patch, refinement=None, *, actor=None):
         if not patch:
             budget.reject(
-                _CandidateOutputError("Executor returned an empty patch"), actor
+                _EmptyPatch("Executor returned an empty patch"), actor
             )
         if len(patch) > self.limits.patch_bytes:
             budget.reject(

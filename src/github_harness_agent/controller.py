@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 from threading import Lock
 
+from .activity import EMPTY_ATTEMPTS_BEFORE_FOCUSED_RETRY
 from .check_artifacts import check_label
 from .checkpoint import DraftCheckpoint, SolverRecovery
 from .ci import CI_BATCH_SIZE, format_ci_feedback, read_ci_report
@@ -77,7 +78,7 @@ def _log_candidate_rejection(job, error, parent):
     ][:16]
     if isinstance(error, ReviewRoundExhausted):
         reason = "review_round_exhausted"
-    elif str(cause) in {"Executor returned an empty patch", "empty patch"}:
+    elif error.empty_patch:
         reason = "empty_patch"
     elif failed_checks:
         reason = "verification_failed"
@@ -287,16 +288,18 @@ def restore_solver_recovery(envelope, scope, head, parent):
         return None
 
 
+_PRIVATE_RECOVERY_KEYS = {"alternate", "test_seed", "red_witness", "tradeoff", "counterexample"}
+
+
 def _retired_draft_envelope(envelope):
     recovery = envelope.get("solver_recovery")
-    private = {"alternate", "test_seed", "red_witness", "tradeoff", "counterexample"}
-    if not isinstance(recovery, dict) or private.isdisjoint(recovery):
+    if not isinstance(recovery, dict) or _PRIVATE_RECOVERY_KEYS.isdisjoint(recovery):
         return envelope
     retired = dict(envelope)
     retired.pop("solver_recovery")
     if recovery.get("goals"):
         retired["solver_recovery"] = {
-            key: value for key, value in recovery.items() if key not in private
+            key: value for key, value in recovery.items() if key not in _PRIVATE_RECOVERY_KEYS
         }
     return retired
 
@@ -310,6 +313,37 @@ def _retire_drafts(data):
         data["retired_draft_checkpoints"] = _retired_draft_envelope(envelope)
         return True
     return False
+
+
+def _resume_review_items(data, batch):
+    """Reconcile the leased request with the current review and any saved draft."""
+    key = data.get("active_review_key")
+    envelope = data.get("draft_checkpoints") or {}
+    recovery = envelope.get("solver_recovery") or {}
+    has_draft = bool(envelope.get("drafts")) or not _PRIVATE_RECOVERY_KEYS.isdisjoint(recovery)
+    previous_items = data.get("feedback", ())
+    if not key and has_draft and len(previous_items) == 1:
+        key = previous_items[0]["key"]
+    if not key:
+        return batch.items
+    current = next((item for item in batch.items if item.key == key), None)
+    previous = next((item for item in previous_items if item["key"] == key), {})
+    parent = previous.get("thread")
+    sibling = next((
+        item for item in batch.items if item.parent_review
+        and item.parent_review == parent and not item.outdated
+    ), None)
+    if sibling:
+        if not has_draft:
+            current = sibling
+        elif current is None:
+            # Newly visible inline feedback can reclassify its parent as context.
+            # Finish an existing draft against its original request.
+            current = next((item for item in batch.handled if item.key == key), None)
+    data["deferred_review_keys"] = [item.key for item in batch.items if item != current]
+    if current:
+        data["active_review_key"] = current.key
+    return (current,) if current else ()
 
 
 class Controller:
@@ -460,6 +494,7 @@ class Controller:
                 data.pop("draft_checkpoints", None)
                 data.pop("active_review_key", None)
                 data.pop("deferred_review_keys", None)
+                data.pop("finding_progress", None)
                 batch = review_batch()
                 for item in batch.handled:
                     data.setdefault("review_outcomes", {}).setdefault(
@@ -538,17 +573,15 @@ class Controller:
                 if batch.head != pr["head"]["sha"]:
                     raise TargetMoved("pull request head views do not agree yet")
                 previous_keys = {item["key"] for item in data.get("feedback", ())}
-                selected = tuple(
-                    item for item in batch.items
-                    if not data.get("active_review_key") or item.key == data["active_review_key"]
-                )
+                selected = _resume_review_items(data, batch)
                 current_keys = {item.key for item in selected}
                 if current_keys != previous_keys:
                     _retire_drafts(data)
                     data.pop("model_attempt_failures", None)
                     data.pop("prior_model_attempt_failures", None)
                 for item in batch.handled:
-                    acknowledge_feedback(data, item)
+                    if item.key not in current_keys:
+                        acknowledge_feedback(data, item)
                 data["feedback"] = [dataclasses.asdict(item) for item in selected]
                 if not data["feedback"] and not data.get("ci_feedback"):
                     data["stage"] = "watch"
@@ -742,9 +775,10 @@ class Controller:
                         # Verify one request at a time. Other requests remain unseen and
                         # are collected again against the newly published head.
                         data["feedback"] = mapped[:1]
-                        data["deferred_review_keys"] = [
-                            item["key"] for item in mapped[1:]
-                        ]
+                        data["deferred_review_keys"] = list(dict.fromkeys([
+                            *(item["key"] for item in mapped[1:]),
+                            *data.get("deferred_review_keys", ()),
+                        ]))
                         if mapped:
                             data["active_review_key"] = mapped[0]["key"]
                             # CI gets its own verified pass and cannot stand in as
@@ -908,6 +942,39 @@ class Controller:
                             if durable:
                                 store.save(job)
 
+                    progress = None
+                    if len(review_keys) == 1:
+                        key = review_keys[0]
+                        progress = data.get("finding_progress", {})
+                        if progress.get("key") != key or progress.get("head") != origin:
+                            progress = {
+                                "head": origin,
+                                "key": key,
+                                "attempts": 0,
+                                "empty_attempts": 0,
+                                "consecutive_empty": 0,
+                                "model_turns": 0,
+                                "accepted_edits": 0,
+                                "rejected_edits": 0,
+                                "strategy": "standard",
+                                "last_verification": "not_run",
+                            }
+                    focused_edit = (
+                        progress is not None
+                        and progress["consecutive_empty"] >= EMPTY_ATTEMPTS_BEFORE_FOCUSED_RETRY
+                    )
+                    if focused_edit:
+                        # The same candidate can now work under the focused edit policy.
+                        excluded = ()
+
+                    def observe_rollout(*, model_turns=0, accepted_edits=0, rejected_edits=0):
+                        with checkpoint_lock:
+                            require_current_draft()
+                            progress["model_turns"] += model_turns
+                            progress["accepted_edits"] += accepted_edits
+                            progress["rejected_edits"] += rejected_edits
+                            store.save(job)
+
                     context = current_context()
                     task = TaskSnapshot(
                         repo,
@@ -925,6 +992,8 @@ class Controller:
                         solver_recovery=solver_recovery,
                         save_solver_recovery=save_solver_recovery,
                         observe_model=lambda *event: store.observe_model(job, *event),
+                        observe_rollout=observe_rollout if progress is not None else None,
+                        focused_review_edit=focused_edit,
                         context=context,
                         verify_base_first=stage == "repair"
                         and bool(data.get("feedback") or data.get("ci_feedback")),
@@ -984,11 +1053,28 @@ class Controller:
                             job["generation"],
                             job["attempts"] + 1,
                         )
+                        if progress is not None:
+                            data["finding_progress"] = progress
+                            progress["attempts"] += 1
+                            store.save(job)
                         result = self.executor.execute(task, path, cancelled=cancelled)
+                        if progress is not None:
+                            progress["last_verification"] = "passed"
                     except AttemptRejected as err:
                         _log_candidate_rejection(job, err, parent)
                         candidate = err.candidate
                         trace = [dataclasses.asdict(route) for route in err.route_trace]
+                        if progress is not None:
+                            if err.verification_failed:
+                                progress["last_verification"] = "failed"
+                            if err.empty_patch:
+                                progress["empty_attempts"] += 1
+                                progress["consecutive_empty"] += 1
+                                if progress["consecutive_empty"] >= EMPTY_ATTEMPTS_BEFORE_FOCUSED_RETRY:
+                                    progress["strategy"] = "focused_edit"
+                            else:
+                                progress["consecutive_empty"] = 0
+                                progress["strategy"] = "standard"
                         if isinstance(err, ReviewRoundExhausted):
                             last_route = candidate or (
                                 err.route_trace[-1] if err.route_trace else None
@@ -1020,6 +1106,14 @@ class Controller:
                             }
                         )
                         data["model_attempt_failures"] = failures
+                        if focused_edit and err.empty_patch:
+                            data["pause_reason"] = (
+                                f"Three consecutive attempts produced no patch for review {key} "
+                                f"at {origin[:12]}, including a focused edit attempt. "
+                                "Inspect the finding and its edit counts before resuming."
+                            )
+                            store.save(job, "paused")
+                            return
                         store.save(job, "queued")
                         return
                     except NeedsClarification as err:
@@ -1042,6 +1136,8 @@ class Controller:
                         data.pop("draft_checkpoints", None)
                         store.save(job, "queued")
                         return
+                    if progress is not None:
+                        progress["consecutive_empty"] = 0
                     data["prepared"] = {
                         **verified_commit(
                             path,
@@ -1161,6 +1257,9 @@ class Controller:
                         )
                     except ExecutionError as error:
                         store.check(job)
+                        finding = data.get("finding_progress")
+                        if finding and prepared.get("review_keys") == [finding["key"]]:
+                            finding["last_verification"] = "failed"
                         raise RebaseConflict(
                             "required verification failed after rebasing"
                         ) from error

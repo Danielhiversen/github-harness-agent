@@ -6,6 +6,8 @@ from uuid import uuid4
 
 from .providers import ModelGatewayClient
 
+EMPTY_ATTEMPTS_BEFORE_FOCUSED_RETRY = 2
+
 ACTIVITY_TABLE = """
 CREATE TABLE IF NOT EXISTS model_activity(
  repo TEXT, kind TEXT, issue INTEGER, slot TEXT, token TEXT,
@@ -76,6 +78,36 @@ def _select(db, repo, pull):
     return rows
 
 
+def _active_finding(data, repo, pull):
+    if data.get("stage") != "repair" or not pull:
+        return None
+    key = data.get("active_review_key")
+    item = next((item for item in data.get("feedback", ()) if item.get("key") == key), None)
+    if not item:
+        return None
+    url = f"https://github.com/{repo}/pull/{pull}"
+    kind, _, identifier = (key or "").partition(":")
+    identifier = identifier.split(":", 1)[0]
+    if kind == "comment" and identifier.isdecimal():
+        url += f"#discussion_r{identifier}"
+    elif kind == "review" and identifier.isdecimal():
+        url += f"#pullrequestreview-{identifier}"
+    elif kind == "conversation" and identifier.isdecimal():
+        url += f"#issuecomment-{identifier}"
+    progress = data.get("finding_progress") or {}
+    if progress.get("head") != data.get("review_head") or progress.get("key") != key:
+        progress = {}
+    return {
+        "url": url, "key": key, "head": data.get("review_head"),
+        "path": item.get("path"), "line": item.get("line"),
+        "pending_count": len(data.get("deferred_review_keys", ())),
+        **{name: progress.get(name) for name in (
+            "attempts", "model_turns", "accepted_edits", "rejected_edits",
+            "empty_attempts", "consecutive_empty", "strategy", "last_verification",
+        )},
+    }
+
+
 def status(store, repo=None, pull=None):
     with store.tx() as db:
         for row in _select(db, repo, pull):
@@ -100,6 +132,7 @@ def status(store, repo=None, pull=None):
                 row["state"] == "queued" and row["due"] > store.clock()
             )
             last_error = data.get("last_error")
+            pull_number = data.get("pull", row["issue"] if row["kind"] == "pull" else None)
             usage = db.execute(
                 """SELECT count(*) AS calls, coalesce(sum(input_tokens),0) AS input_tokens,
                    coalesce(sum(output_tokens),0) AS output_tokens,
@@ -118,9 +151,8 @@ def status(store, repo=None, pull=None):
                         "attempts",
                     )
                 },
-                "pull": data.get(
-                    "pull", row["issue"] if row["kind"] == "pull" else None
-                ),
+                "pull": pull_number,
+                "active_finding": _active_finding(data, row["repo"], pull_number),
                 "branch": data.get("branch"),
                 "stage": data.get("stage"),
                 "last_commit": data.get("last_commit"),
@@ -158,6 +190,11 @@ def control(store, repo, pull, command):
         if command == "pause":
             data["pause_reason"] = "operator paused this PR"
         if command == "resume":
+            progress = data.get("finding_progress") or {}
+            if progress.get("consecutive_empty", 0) > EMPTY_ATTEMPTS_BEFORE_FOCUSED_RETRY:
+                progress.update(consecutive_empty=0, strategy="standard")
+                data.pop("model_attempt_failures", None)
+                data.pop("prior_model_attempt_failures", None)
             if data.get(
                 "pause_reason"
             ) == "review repair round limit reached" and data.get(

@@ -150,6 +150,37 @@ def test_approval_can_include_a_review_request():
     assert item.thread == "review:19"
 
 
+@pytest.mark.parametrize("adopted", [True, False])
+def test_pr19_inline_finding_precedes_its_review_body(adopted):
+    from github_harness_agent.test_updates import requests_new_tests
+
+    github = ReviewGitHub()
+    body = (
+        "The timeout fix preserves completed work. All 192 repository tests passed. "
+        "The permission-denial case still consumes the scan budget."
+    )
+    parent = review(6083640070, body=body, state="CHANGES_REQUESTED")
+    request = (
+        "Stop the scan on an HTTP 403 from the real client. Please cover this with "
+        "a mocked HTTP 403 and assert one request and one provider failure."
+    )
+    inline = dict(comment(4715804048, body=request), pullRequestReview=parent)
+    github.pages = [[dict(thread("inline", [inline]), path="netatmo_client/catalog/__init__.py",
+                          line=496, isOutdated=False)], []]
+    github.reviews = [parent]
+    options = {"adopted_at": "2025-12-01T00:00:00Z"} if adopted else {}
+    selected = collect(github, **options).items[0]
+    assert (selected.reply_to, selected.line, selected.review_context) == (4715804048, 496, body)
+    assert selected.parent_review == "review:6083640070"
+    assert requests_new_tests(selected.body)
+
+    # An independent request in the body remains eligible after the inline repair.
+    parent["body"] = "Please add a migration guide."
+    (remaining,) = collect(github, seen=[selected.key], **options).items
+    assert remaining.thread == "review:6083640070"
+    assert remaining.body == parent["body"]
+
+
 def test_collects_body_and_all_unresolved_threads_and_filters_bot_comments():
     github = ReviewGitHub()
     batch = collect(github)
@@ -174,6 +205,50 @@ def test_new_review_and_edited_body_remain_pending_after_previous_batch():
         "Add a test.",
         "Update the example.",
     ]
+
+
+@pytest.mark.parametrize("separate_request", [False, True])
+def test_review_summary_referring_inline_does_not_hide_a_separate_request(separate_request):
+    github = ReviewGitHub()
+    body = (
+        "I rechecked the scheduler and its tests. " * 8
+        + "One reporting defect remains, described inline. "
+        + ("Please add a migration guide." if separate_request else "")
+    )
+    submitted = review(7, body=body, state="CHANGES_REQUESTED")
+    github.reviews = [submitted]
+    inline = dict(comment(10), pullRequestReview=submitted)
+    github.pages = [[dict(thread("inline", [inline]), isOutdated=False)], []]
+    batch = collect(github, adopted_at="2025-12-31T00:00:00Z")
+    assert any(item.thread == "inline" for item in batch.items)
+    assert any(item.thread == "review:7" for item in batch.items) == separate_request
+    assert any(item.thread == "review:7" for item in batch.handled) != separate_request
+
+
+@pytest.mark.parametrize("adopted", [False, True])
+@pytest.mark.parametrize(("threads", "extra", "summary_only"), [
+    (2, "", True),
+    (1, "", False),
+    (0, "", False),
+    (2, " Please add a migration guide.", False),
+])
+def test_counted_review_findings_require_matching_inline_threads(adopted, threads, extra, summary_only):
+    github = ReviewGitHub()
+    summary = (
+        "The previous continent-label finding is fixed. All repository tests passed locally. "
+        "I reproduced two remaining failure-handling issues using the real client with mocked HTTP responses."
+    )
+    submitted = review(77, body=summary + extra, state="CHANGES_REQUESTED")
+    github.reviews = [submitted]
+    findings = ["Preserve records after a timeout.", "Stop after an account-wide denial."]
+    github.pages = [[], []]
+    for i, body in enumerate(findings[:threads]):
+        root = dict(comment(100 + i, body=body), pullRequestReview=submitted)
+        github.pages[i].append(dict(thread(str(i), [root]), isOutdated=False))
+    batch = collect(github, adopted_at="2025-12-31T00:00:00Z" if adopted else None)
+    assert [item.body for item in batch.items if item.path] == findings[:threads]
+    assert any(item.thread == "review:77" for item in batch.handled) == summary_only
+    assert any(item.thread == "review:77" for item in batch.items) != summary_only
 
 
 def test_adopted_pull_distinguishes_handled_history_from_current_inline_feedback():

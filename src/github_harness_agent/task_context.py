@@ -330,6 +330,11 @@ def build_task_context(
         )
     if feedback:
         sections["review-index"] = "\n\n".join(index_lines)
+        if any(item.get("review_context") for item in feedback):
+            preview.append(
+                "The parent review text provides context. On this pass, implement and "
+                "verify the selected inline request in the body field."
+            )
         preview.append(
             "Review requests against this commit:\n"
             + json.dumps(current, ensure_ascii=False)

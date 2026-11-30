@@ -296,6 +296,7 @@ class Store:
                             "feedback",
                             "review_head",
                             "model_attempt_failures",
+                            "finding_progress",
                             "ci_feedback",
                             "draft_checkpoints",
                         ):

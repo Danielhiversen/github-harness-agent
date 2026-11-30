@@ -114,6 +114,7 @@ def _review_sentences(body: str):
 
 _FIXTURE_COVERAGE = re.compile(
     r"^(?:please\s+)?cover\s+.+?\s+with\s+(?:a\s+|an?\s+\w+\s+)?fixtures?\b"
+    r"|^(?:please\s+)?cover\s+.+?\s+with\s+(?:an?\s+)?mocked\s+.+?\band\s+assert\b"
     r"|\b(?:with|add|include|provide|write|use)\s+(?:a|an)\s+"
     r"(?:[A-Za-z-]+\s+){0,3}fixture\s+for\s+\S", re.IGNORECASE,
 )

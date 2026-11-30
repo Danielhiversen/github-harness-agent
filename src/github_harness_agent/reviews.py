@@ -81,6 +81,8 @@ class Feedback:
     diff_side: str | None = None
     test_update_head: str | None = None
     revision_at: float | None = None
+    parent_review: str | None = None
+    review_context: str | None = None
 
 
 ReviewItem = Feedback
@@ -105,7 +107,18 @@ def _review_batch(head, items, retry_at, handled=()):
     actionable, ignored = [], list(handled)
     for item in items:
         (ignored if _ACKNOWLEDGMENT.fullmatch(item.body.strip()) else actionable).append(item)
-    return ReviewBatch(head, tuple(actionable), retry_at, tuple(ignored))
+    # Keep other reviews in their original order. Within a review, work on
+    # current anchored findings before considering a separate body request.
+    children = {}
+    for item in actionable:
+        if item.parent_review and not item.outdated:
+            children.setdefault(item.parent_review, []).append(item)
+    ordered = {}
+    for item in actionable:
+        for child in children.get(item.thread, ()):
+            ordered[child.key] = child
+        ordered[item.key] = item
+    return ReviewBatch(head, tuple(ordered.values()), retry_at, tuple(ignored))
 
 
 def map_feedback(item: Feedback, source: str | None) -> Feedback | None:
@@ -203,10 +216,38 @@ _REVIEW_REFERENCE = re.compile(
     re.IGNORECASE,
 )
 _INLINE_CONTEXT = re.compile(r"\bI (?:found|noticed|spotted)\b", re.IGNORECASE)
+_INLINE_REFERENCE = re.compile(r"\b(?:described|documented|noted) inline\b", re.IGNORECASE)
+_COUNT_WORDS = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten")
+_COUNTED_FINDINGS = re.compile(
+    r"(?:^|[.!?]\s+)\s*I (?:found|reproduced|identified|observed) "
+    r"(?P<count>\d+|\w+) (?:[\w-]+ ){0,3}(?:issues?|findings?|defects?|bugs?)"
+    r"(?: (?:using|with) [^.!?\n]+)?[.!]?\s*$",
+    re.IGNORECASE,
+)
+_SEPARATE_BODY_REQUEST = re.compile(
+    r"\b(?:please|should|must|can you|could you)\b"
+    r"|(?:^|[.!?]\s+)\s*(?:[-*]\s+|\d+\.\s+)?"
+    r"(?:add|remove|fix|change|use|make|preserve|update|handle|reject)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
 _BODY_REQUEST = re.compile(
     r"\b(?:please|should|must|can you|could you|add|remove|fix|change|use|make|preserve|update|handle|reject)\b",
     re.IGNORECASE,
 )
+
+
+def _summarizes_threads(body, thread_count):
+    if not thread_count or _SEPARATE_BODY_REQUEST.search(body):
+        return False
+    if _INLINE_REFERENCE.search(body):
+        return True
+    match = _COUNTED_FINDINGS.search(body)
+    if not match:
+        return False
+    count = match["count"].casefold()
+    return count == str(thread_count) or (
+        thread_count < len(_COUNT_WORDS) and count == _COUNT_WORDS[thread_count]
+    )
 
 
 def _prior_review_replies(conversation, reviews, candidates, bot_login):
@@ -308,8 +349,9 @@ def collect_reviews(
     reviewers = {}
     history = []
     body_items = {}
+    review_context = {}
     inline_items = []
-    current_threads = set()
+    current_threads = {}
     cutoff = _review_time(adopted_at)
 
     def allowed(login):
@@ -348,6 +390,7 @@ def collect_reviews(
             if review["state"] == "APPROVED" and not _BODY_REQUEST.search(body):
                 continue
             thread = f"review:{review['fullDatabaseId']}"
+            review_context[thread] = review["body"]
             key = f"{thread}:{_digest(body, review.get('lastEditedAt'))}"
             if key not in previous_keys:
                 test_update_head = (
@@ -370,16 +413,13 @@ def collect_reviews(
             root = int(comments[0]["fullDatabaseId"])
             root_review = comments[0].get("pullRequestReview") or {}
             review_id = str(root_review.get("fullDatabaseId") or "")
+            parent_review = f"review:{review_id}" if review_id else None
             root_login = _author(comments[0], bot_login)
-            if (
-                cutoff
-                and root_login
-                and allowed(root_login)
-                and _review_submitted(root_review)
-            ):
-                known.add(thread["id"])
+            if root_login and _review_submitted(root_review) and allowed(root_login):
+                if cutoff:
+                    known.add(thread["id"])
                 if review_id and not thread["isOutdated"]:
-                    current_threads.add(review_id)
+                    current_threads.setdefault(review_id, set()).add(thread["id"])
             for comment in comments:
                 login = _author(comment, bot_login)
                 body = comment["body"].strip()
@@ -426,6 +466,8 @@ def collect_reviews(
                             comments[0]["diffHunk"],
                             thread.get("diffSide"),
                             revision_at=when.timestamp() if when else None,
+                            parent_review=parent_review,
+                            review_context=review_context.get(parent_review),
                         ),
                         review_id,
                         when,
@@ -450,11 +492,17 @@ def collect_reviews(
         if key not in previous_keys and allowed(login):
             items.append(Feedback(key, thread, None, comment["body"], login, revision_at=when.timestamp()))
 
+    inline_summaries = [
+        body_items.pop(identifier)
+        for identifier, item in tuple(body_items.items())
+        if _summarizes_threads(item.body, len(current_threads.get(identifier, ())))
+    ]
     if cutoff is None:
         return _review_batch(
             head,
             tuple(body_items.values()) + tuple(row[0] for row in inline_items) + tuple(items),
             retry_at,
+            inline_summaries,
         )
 
     requests = {
@@ -505,7 +553,7 @@ def collect_reviews(
             and current_reviews[login] > revision
         )
 
-    handled = []
+    handled = inline_summaries
     for identifier, item in body_items.items():
         if addressed(identifier, _review_revision(requests[identifier]), item.author):
             handled.append(item)

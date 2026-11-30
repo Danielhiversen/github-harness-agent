@@ -4,6 +4,34 @@ from github_harness_agent.activity import control, status
 from github_harness_agent.store import LeaseLost, Store
 
 
+def test_status_links_the_selected_finding_and_scopes_its_metrics(tmp_path):
+    store = Store(tmp_path / "jobs.db")
+    key = "comment:4715804048:digest"
+    item = {"key": key, "path": "netatmo_client/catalog/__init__.py", "line": 496}
+    data = {
+        "stage": "repair", "pull": 19, "review_head": "abc", "feedback": [item],
+        "active_review_key": key, "deferred_review_keys": ["review:4:digest"],
+    }
+    store.enqueue("org/weather", 4, data)
+    job = store.claim()
+    finding = next(status(store, "org/weather", 19))["active_finding"]
+    assert finding["url"] == "https://github.com/org/weather/pull/19#discussion_r4715804048"
+    assert (finding["path"], finding["line"], finding["pending_count"]) == (item["path"], 496, 1)
+    assert finding["attempts"] is None
+
+    job["data"]["finding_progress"] = {
+        "key": key, "head": "abc", "attempts": 3, "model_turns": 10,
+        "accepted_edits": 1, "rejected_edits": 2, "strategy": "focused_edit",
+    }
+    store.save(job)
+    finding = next(status(store, "org/weather", 19))["active_finding"]
+    assert (finding["attempts"], finding["model_turns"], finding["accepted_edits"],
+            finding["rejected_edits"], finding["strategy"]) == (3, 10, 1, 2, "focused_edit")
+    job["data"]["review_head"] = "new"
+    store.save(job)
+    assert next(status(store, "org/weather", 19))["active_finding"]["attempts"] is None
+
+
 def test_lifetime_usage_accumulates_across_rejection_restart_adoption_and_review(tmp_path):
     repo = "org/project"
     store = Store(tmp_path / "jobs.db")
