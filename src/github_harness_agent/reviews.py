@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 
 from .github import GitHubError, validate_repository
+from .mentions import has_mention
 from .publish import ClosedPull, Journal, StaleHead
 
 
@@ -337,6 +338,7 @@ def collect_reviews(
     debounce_seconds: int = 20,
     now: datetime | None = None,
     adopted_at: str | None = None,
+    reserve_mentions: bool = False,
 ) -> ReviewBatch:
     owner, name = validate_repository(repo).split("/")
     params = {"owner": owner, "repo": name, "pull": pull}
@@ -385,7 +387,10 @@ def collect_reviews(
                 continue
             login = _author(review, bot_login)
             body = review["body"].strip()
-            if not login or not body or not allowed(login):
+            if (
+                not login or not body or not allowed(login)
+                or (reserve_mentions and has_mention(review["body"], bot_login))
+            ):
                 continue
             thread = f"review:{review['fullDatabaseId']}"
             review_context[thread] = review["body"]
@@ -425,6 +430,7 @@ def collect_reviews(
                     comment["state"] != "SUBMITTED"
                     or not login
                     or not body
+                    or (reserve_mentions and has_mention(comment["body"], bot_login))
                     or not allowed(login)
                 ):
                     continue
@@ -483,7 +489,10 @@ def collect_reviews(
         body = (comment.get("body") or "").strip()
         revision = comment.get("updated_at") or comment.get("created_at")
         when = _review_time(revision)
-        if not login or not body or not when or (cutoff and when <= cutoff):
+        if (
+            not login or not body or not when or (cutoff and when <= cutoff)
+            or (reserve_mentions and has_mention(comment.get("body"), bot_login))
+        ):
             continue
         thread = f"conversation:{comment['id']}"
         key = f"{thread}:{_digest(body, revision)}"

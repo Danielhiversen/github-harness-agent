@@ -114,6 +114,7 @@ class Gateway(Protocol):
         provider_offset: int = 0,
         after_provider: str | None = None,
         max_output_tokens: int | None = None,
+        use_codex: bool = False,
     ): ...
 
 
@@ -243,6 +244,7 @@ class TaskSnapshot:
     focused_review_edit: bool = False
     observe_rollout: Callable | None = field(default=None, repr=False, compare=False)
     regression_runner: tuple[str, ...] = ()
+    use_codex: bool = False
 
 
 @dataclass(frozen=True)
@@ -403,6 +405,8 @@ class _Budget:
     ):
         excluded_models = tuple(dict.fromkeys((*self.task.excluded_models, *exclude)))
         options = {"exclude": excluded_models} if excluded_models else {}
+        if self.task.use_codex:
+            options["use_codex"] = True
         if after_provider:
             options["after_provider"] = after_provider
         elif self.task.provider_offset and not self.task.review_recovery:

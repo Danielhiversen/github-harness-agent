@@ -122,6 +122,25 @@ def collect(github, **kwargs):
     )
 
 
+@pytest.mark.parametrize(("options", "tagged_count"), [({}, 3), ({"reserve_mentions": True}, 0)])
+def test_direct_mentions_in_all_review_sources_follow_repo_policy(options, tagged_count):
+    github = ReviewGitHub()
+    tagged = "@TEST-APP, fix this bug."
+    github.reviews = [review(1, body=tagged), review(2, body="Improve the error.")]
+    github.pages = [[thread("a", [comment(3, body=tagged)]),
+                     thread("b", [comment(4, body="Use a single query.")])], []]
+    github.comments = [
+        {"id": i, "body": body, "user": {"login": "maintainer"}, "created_at": "2026-01-02T00:00:00Z"}
+        for i, body in enumerate((tagged, "Document the new flag."), 5)
+    ]
+    batch = collect(github, **options)
+    assert sum(item.body == tagged for item in batch.items) == tagged_count
+    assert {item.body for item in batch.items if item.body != tagged} == {
+        "Improve the error.", "Use a single query.", "Document the new flag.",
+    }
+    assert not batch.handled
+
+
 def test_collects_new_maintainer_conversation_comments_and_edits():
     github = ReviewGitHub()
     github.reviews = []

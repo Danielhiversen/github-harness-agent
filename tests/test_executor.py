@@ -69,12 +69,15 @@ class ScriptedGateway:
         self.code = code
         self.python = python
         self.roles = []
+        self.codex_modes = []
         self.composition_evidence = {}
 
     def complete(
-        self, *, role, messages, tools=(), timeout=None, exclude=(), after_provider=None
+        self, *, role, messages, tools=(), timeout=None, exclude=(), after_provider=None,
+        use_codex=False,
     ):
         self.roles.append(role)
+        self.codex_modes.append(use_codex)
         content = "Done"
         calls = ()
         if role in {"proposal", "composition"}:
@@ -1123,15 +1126,17 @@ def test_clarification_propagates_without_verifying_an_empty_patch(fixture):
         PlainExecutor(runner, ClarifyingGateway(None)).execute(task, source)
 
 
-def test_harness2_sequential_recursion_uses_distinct_workspaces(fixture):
+@pytest.mark.parametrize("use_codex", [False, True])
+def test_harness2_sequential_recursion_uses_distinct_workspaces(fixture, use_codex):
     pytest.importorskip("harness2")
     task, source, runner = fixture
     gateway = ScriptedGateway(
         "from pathlib import Path\n"
         "p=Path('number.txt')\nassert p.read_text() == '3\\n'\np.write_text('4\\n')"
     )
-    result = Harness2Executor(runner, gateway).execute(task, source)
+    result = Harness2Executor(runner, gateway).execute(replace(task, use_codex=use_codex), source)
     assert len(runner.workspaces) == 5
+    assert set(gateway.codex_modes) == {use_codex}
     assert gateway.roles.count("proposal") == 2
     assert gateway.roles.count("composition") == 1
     assert {evidence.label for evidence in result.refinement.candidates} == {

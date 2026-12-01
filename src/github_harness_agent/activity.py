@@ -62,12 +62,15 @@ def _iso(value):
     )
 
 
-def _select(db, repo, pull, issue=None):
-    query = "SELECT * FROM tasks"
+def _select(db, repo, pull, issue=None, delivery=None):
+    query = "SELECT * FROM tasks WHERE 1=1"
     params = []
     if repo is not None:
-        query += " WHERE repo=?"
+        query += " AND repo=?"
         params.append(repo)
+    if delivery is not None:
+        query += " AND kind='mention' AND json_extract(data,'$.delivery')=?"
+        params.append(delivery)
     if issue is not None:
         query += " AND kind='issue' AND issue=? AND state!='superseded'"
         params.append(issue)
@@ -111,9 +114,9 @@ def _active_finding(data, repo, pull):
     }
 
 
-def status(store, repo=None, pull=None, *, issue=None):
+def status(store, repo=None, pull=None, *, issue=None, delivery=None):
     with store.tx() as db:
-        for row in _select(db, repo, pull, issue):
+        for row in _select(db, repo, pull, issue, delivery):
             data = json.loads(row["data"])
             key = (row["repo"], row["kind"], row["issue"])
             models = db.execute(
@@ -136,6 +139,11 @@ def status(store, repo=None, pull=None, *, issue=None):
             )
             last_error = data.get("last_error")
             pull_number = data.get("pull", row["issue"] if row["kind"] == "pull" else None)
+            issue_number = row["issue"]
+            if row["kind"] == "mention":
+                mention = data["mention"]
+                pull_number = mention["number"] if mention["kind"] == "pull" else data.get("pull")
+                issue_number = mention["number"] if mention["kind"] == "issue" else None
             usage = db.execute(
                 """SELECT count(*) AS calls, coalesce(sum(input_tokens),0) AS input_tokens,
                    coalesce(sum(output_tokens),0) AS output_tokens,
@@ -148,12 +156,13 @@ def status(store, repo=None, pull=None, *, issue=None):
                     for k in (
                         "repo",
                         "kind",
-                        "issue",
                         "state",
                         "generation",
                         "attempts",
                     )
                 },
+                **({"delivery": data["delivery"]} if row["kind"] == "mention" else {}),
+                "issue": issue_number,
                 "pull": pull_number,
                 "active_finding": _active_finding(data, row["repo"], pull_number),
                 "branch": data.get("branch"),
@@ -179,12 +188,14 @@ def status(store, repo=None, pull=None, *, issue=None):
             }
 
 
-def control(store, repo, pull, command, *, issue=None):
+def control(store, repo, pull, command, *, issue=None, delivery=None):
     expected = {"retry": "queued", "resume": "paused", "pause": "queued"}[command]
+    target = "issue" if issue is not None else "PR"
+    if delivery is not None:
+        target = "mention"
     with store.tx() as db:
-        rows = _select(db, repo, pull, issue)
+        rows = _select(db, repo, pull, issue, delivery)
         if len(rows) != 1:
-            target = "issue" if issue is not None else "pull request"
             raise ValueError(f"Expected a single tracked job for this {target}")
         (row,) = rows
         if row["state"] != expected:
@@ -194,7 +205,6 @@ def control(store, repo, pull, command, *, issue=None):
         data = json.loads(row["data"])
         next_state = "queued"
         if command == "pause":
-            target = "issue" if issue is not None else "PR"
             data["pause_reason"] = f"operator paused this {target}"
             next_state = "paused"
         if command == "resume":

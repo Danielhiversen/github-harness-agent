@@ -30,9 +30,24 @@ _TASK_TABLE = """
 CREATE TABLE IF NOT EXISTS tasks(
     repo TEXT, issue INTEGER, state TEXT, generation INTEGER,
     token TEXT, expires REAL, due REAL, data TEXT, attempts INTEGER,
-    kind TEXT NOT NULL DEFAULT 'issue' CHECK(kind IN ('issue', 'pull')),
+    kind TEXT NOT NULL DEFAULT 'issue' CHECK(kind IN ('issue', 'pull', 'mention')),
     PRIMARY KEY(repo,kind,issue));
 """
+
+
+def _supersede_unstarted_assignment(db, repo, issue, title, body):
+    db.execute(
+        """UPDATE tasks SET state='superseded',generation=generation+1
+           WHERE repo=? AND kind='issue' AND issue=? AND state='queued' AND attempts=0
+           AND json_extract(data,'$.stage')='implement'
+           AND json_extract(data,'$.title')=? AND json_extract(data,'$.body')=?
+           AND json_extract(data,'$.pull') IS NULL
+           AND json_extract(data,'$.prepared') IS NULL
+           AND json_extract(data,'$.draft_checkpoints') IS NULL
+           AND json_extract(data,'$.revision_prepared_draft') IS NULL
+           AND json_extract(data,'$.github_operations') IS NULL""",
+        (repo, issue, title, body),
+    )
 
 
 class Store:
@@ -47,14 +62,22 @@ class Store:
             db.execute(ACTIVITY_TABLE)
             db.execute(USAGE_TABLE)
             db.execute("CREATE INDEX IF NOT EXISTS usage_job ON model_usage(repo,kind,issue)")
-            columns = db.execute("PRAGMA table_info(tasks)").fetchall()
-            if columns and not any(column["name"] == "kind" for column in columns):
-                db.execute("ALTER TABLE tasks RENAME TO issue_tasks")
+            if db.execute("PRAGMA user_version").fetchone()[0] == 0:
+                columns = {c["name"] for c in db.execute("PRAGMA table_info(tasks)")}
+                if columns:
+                    db.execute("ALTER TABLE tasks RENAME TO old_tasks")
                 db.execute(_TASK_TABLE)
-                db.execute("INSERT INTO tasks SELECT *, 'issue' FROM issue_tasks")
-                db.execute("DROP TABLE issue_tasks")
-            else:
-                db.execute(_TASK_TABLE)
+                if columns:
+                    kind = "kind" if "kind" in columns else "'issue'"
+                    db.execute(f"""INSERT INTO tasks SELECT repo,issue,state,generation,token,
+                        expires,due,data,attempts,{kind} FROM old_tasks""")
+                    db.execute("DROP TABLE old_tasks")
+                db.execute("PRAGMA user_version=1")
+            db.execute("""CREATE INDEX IF NOT EXISTS leased_tasks ON tasks(repo,expires)
+                          WHERE state='running'""")
+            db.execute("""CREATE INDEX IF NOT EXISTS issue_body_mentions
+                          ON tasks(repo,json_extract(data,'$.mention.number'))
+                          WHERE kind='mention' AND json_extract(data,'$.mention.source')='issue'""")
 
     @contextmanager
     def tx(self):
@@ -71,13 +94,25 @@ class Store:
     def receive(self, delivery, event, payload, *, ci_failure=None):
         with self.tx() as db:
             now = self.clock()
-            inserted = bool(
-                db.execute(
-                    "INSERT OR IGNORE INTO deliveries VALUES(?,?,?,?)",
-                    (delivery, json.dumps(payload), event, now),
-                ).rowcount
+            inbox = db.execute(
+                "INSERT OR IGNORE INTO deliveries VALUES(?,?,?,?)",
+                (delivery, json.dumps(payload), event, now),
             )
-            if inserted and ci_failure is not None:
+            if not inbox.rowcount:
+                return False
+            mention = payload.get("_agent_mention")
+            if isinstance(mention, dict):
+                repo = payload["repository"]["full_name"]
+                data = {"stage": "mention", "mention": mention, "delivery": delivery}
+                title = (payload.get("issue") or {}).get("title")
+                if mention.get("source") == "issue" and isinstance(title, str):
+                    data["issue_title_at_mention"] = title
+                    _supersede_unstarted_assignment(db, repo, mention["number"], title, mention["body"])
+                db.execute(
+                    """INSERT INTO tasks VALUES(?,?,'queued',1,NULL,0,?,?,0,'mention')""",
+                    (repo, inbox.lastrowid, now, json.dumps(data)),
+                )
+            if ci_failure is not None:
                 sha, key = ci_failure
                 db.execute(
                     """UPDATE tasks SET due=MIN(due,?) WHERE repo=? AND state='queued'
@@ -93,7 +128,7 @@ class Store:
                         key.removeprefix(f"{sha}:"),
                     ),
                 )
-            return inserted
+            return True
 
     def events(self):
         with self.tx() as db:
@@ -105,8 +140,19 @@ class Store:
         with self.tx() as db:
             db.execute("UPDATE deliveries SET payload=NULL WHERE id=?", (delivery,))
 
-    def enqueue(self, repo, issue, data):
+    def enqueue(self, repo, issue, data, *, mention_users=()):
         with self.tx() as db:
+            if mention_users and any(
+                row[0] in mention_users for row in db.execute(
+                    """SELECT json_extract(data,'$.mention.actor') FROM tasks
+                       WHERE repo=? AND kind='mention' AND json_extract(data,'$.mention.source')='issue'
+                       AND json_extract(data,'$.mention.number')=? AND json_extract(data,'$.mention.body')=?
+                       AND json_extract(data,'$.issue_title_at_mention')=? AND state!='cancelled'""",
+                    (repo, issue, data["body"], data["title"]),
+                )
+            ):
+                _supersede_unstarted_assignment(db, repo, issue, data["title"], data["body"])
+                return
             if db.execute(
                 """SELECT 1 FROM tasks WHERE repo=? AND kind='pull'
                    AND state NOT IN ('complete','cancelled')
@@ -482,14 +528,28 @@ class Store:
     def claim(self, ttl=900, *, pull: tuple[str, int] | None = None, repo_ttls=None):
         now = self.clock()
         selection = ""
-        parameters = (now, now)
+        parameters = (now, now, now)
         if pull is not None:
             selection = " AND repo=? AND kind='pull' AND issue=?"
             parameters += pull
         with self.tx() as db:
+            # GitHub issues and PRs share a number space. A mention stores its
+            # subject in data, and an issue job can also own a PR in data.pull.
             row = db.execute(
                 """SELECT * FROM tasks WHERE ((state='queued' AND due<=?)
-                OR (state='running' AND expires<=?))"""
+                OR (state='running' AND expires<=?))
+                AND NOT EXISTS (
+                    SELECT 1 FROM tasks AS busy WHERE busy.repo=tasks.repo
+                    AND busy.state='running' AND busy.expires>?
+                    AND (
+                      (busy.kind='mention' AND json_extract(busy.data,'$.mention.number') IN
+                        (COALESCE(json_extract(tasks.data,'$.mention.number'),tasks.issue),
+                         json_extract(tasks.data,'$.pull')))
+                      OR (tasks.kind='mention' AND busy.kind!='mention'
+                        AND json_extract(tasks.data,'$.mention.number') IN
+                        (busy.issue,json_extract(busy.data,'$.pull')))
+                    )
+                )"""
                 + selection
                 + " ORDER BY due,repo,kind,issue LIMIT 1",
                 parameters,

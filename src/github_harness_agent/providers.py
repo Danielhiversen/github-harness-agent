@@ -25,7 +25,7 @@ from urllib.parse import quote
 
 import httpx
 import yaml
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -56,6 +56,9 @@ _LOCAL_ATTEMPT_MAX = 480
 _MODEL_BACKOFF_SECONDS = 15
 _UNAVAILABLE_MODEL_BACKOFF_SECONDS = 15 * 60
 _INFERENCE_BACKOFF_MAX_SECONDS = 900
+
+CODEX_ROUTE = "codex-cli"
+CODEX_MODEL = "codex-default"
 
 PUBLIC_ALIASES = frozenset(
     {
@@ -196,10 +199,14 @@ class ProviderExhausted(RuntimeError):
 
 
 @dataclass(frozen=True)
-class _Route:
+class _ModelIdentity:
     alias: str
     model: str
     protocol: str
+
+
+@dataclass(frozen=True)
+class _Route(_ModelIdentity):
     url: str
     headers: dict[str, str]
     max_tokens: int
@@ -411,7 +418,7 @@ def _response_tokens(route, body):
 
 
 def _decode(
-    route: _Route, role: str, body: dict, tools: Sequence[Mapping]
+    route: _ModelIdentity, role: str, body: dict, tools: Sequence[Mapping]
 ) -> Completion:
     context = None
     required_numbered_tool = _required_numbered_tool_name(tools)
@@ -1229,37 +1236,24 @@ class _Request(BaseModel):
 def create_model_gateway(router: ProviderRouter, token: str) -> FastAPI:
     if not token:
         raise ValueError("Empty model gateway token")
-    app = FastAPI(openapi_url=None)
     expected = f"Bearer {token}".encode()
 
-    @app.post("/complete")
-    def complete(payload: _Request, authorization: str = Header(default="")) -> dict:
+    def authenticate(authorization: str = Header(default="")):
         if not hmac.compare_digest(authorization.encode(), expected):
             raise HTTPException(401, "Gateway authentication required")
+
+    app = FastAPI(openapi_url=None, dependencies=[Depends(authenticate)])
+
+    def completion_response(call, payload):
         try:
-            return asdict(router.complete(**payload.model_dump()))
+            return asdict(call(**payload.model_dump()))
         except ProviderExhausted as exc:
             raise HTTPException(
                 503, {"retry_at": exc.retry_at, "failures": exc.failures, "usage": exc.usage}
             ) from None
 
-    @app.post("/complete/observed")
-    def observed(payload: _Request, authorization: str = Header(default="")):
-        if not hmac.compare_digest(authorization.encode(), expected):
-            raise HTTPException(401, "Gateway authentication required")
-
+    def observed_response(events):
         def stream():
-            events = router._events(
-                router.routes,
-                payload.role,
-                payload.messages,
-                payload.tools,
-                payload.timeout,
-                exclusions=set(payload.exclude),
-                provider_offset=payload.provider_offset,
-                after_provider=payload.after_provider,
-                max_output_tokens=payload.max_output_tokens,
-            )
             try:
                 for event in events:
                     if isinstance(event, Completion):
@@ -1284,6 +1278,42 @@ def create_model_gateway(router: ProviderRouter, token: str) -> FastAPI:
 
         return StreamingResponse(stream(), media_type="application/x-ndjson")
 
+    @app.post("/complete")
+    def complete(payload: _Request) -> dict:
+        return completion_response(router.complete, payload)
+
+    @app.post("/complete/observed")
+    def observed(payload: _Request):
+        events = router._events(
+            router.routes,
+            payload.role,
+            payload.messages,
+            payload.tools,
+            payload.timeout,
+            exclusions=set(payload.exclude),
+            provider_offset=payload.provider_offset,
+            after_provider=payload.after_provider,
+            max_output_tokens=payload.max_output_tokens,
+        )
+        return observed_response(events)
+
+    @app.post("/codex/complete")
+    def codex_completion(payload: _Request) -> dict:
+        from .codex_cli import complete_codex
+
+        return completion_response(complete_codex, payload)
+
+    @app.post("/codex/complete/observed")
+    def codex_observed(payload: _Request):
+        from .codex_cli import complete_codex
+
+        def events():
+            if (CODEX_ROUTE, CODEX_MODEL) not in payload.exclude:
+                yield {"provider": CODEX_ROUTE, "model": CODEX_MODEL}
+            yield complete_codex(**payload.model_dump())
+
+        return observed_response(events())
+
     return app
 
 
@@ -1294,6 +1324,7 @@ class ModelGatewayClient:
         if not base_url or not token:
             raise ValueError("Model gateway URL and token are required")
         self.url = f"{base_url.rstrip('/')}/complete"
+        self.codex_url = f"{base_url.rstrip('/')}/codex/complete"
         self.headers = {"Authorization": f"Bearer {token}"}
         self.client = client or httpx.Client(follow_redirects=False, trust_env=False)
 
@@ -1313,6 +1344,7 @@ class ModelGatewayClient:
         after_provider: str | None = None,
         max_output_tokens: int | None = None,
         on_attempt=None,
+        use_codex: bool = False,
     ) -> Completion:
         _validate_offset(provider_offset)
         _validate_output_limit(max_output_tokens)
@@ -1322,6 +1354,7 @@ class ModelGatewayClient:
         headroom = min(1, limit / 10)
         gateway_timeout = limit - headroom if timeout is not None else None
         receive_timeout = limit if timeout is not None else limit + headroom
+        url = self.codex_url if use_codex else self.url
         try:
             request = {
                 "headers": self.headers,
@@ -1347,7 +1380,7 @@ class ModelGatewayClient:
                 },
             }
             if on_attempt is None:
-                response = self.client.post(self.url, **request)
+                response = self.client.post(url, **request)
                 if response.status_code == 503:
                     details = response.json()["detail"]
                     raise ProviderExhausted(
@@ -1359,7 +1392,7 @@ class ModelGatewayClient:
                 result = response.json()
             else:
                 with self.client.stream(
-                    "POST", self.url + "/observed", **request
+                    "POST", url + "/observed", **request
                 ) as response:
                     if response.status_code in {404, 405}:
                         # Rollouts can briefly pair a newer worker with the previous gateway.
@@ -1372,6 +1405,7 @@ class ModelGatewayClient:
                             provider_offset=provider_offset,
                             after_provider=after_provider,
                             max_output_tokens=max_output_tokens,
+                            use_codex=use_codex,
                         )
                     response.raise_for_status()
                     for line in response.iter_lines():

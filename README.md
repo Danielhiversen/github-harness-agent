@@ -58,6 +58,29 @@ To see the blocker for an unpublished issue, run `uv run github-harness-agent --
 
 The global `fence` command also pauses issues waiting for an answer. After an operator resumes the issue, the next reconciliation checks for replies and issue edits that arrived during the pause.
 
+### Start a coding task with an @mention
+
+Set `mention_users` in each repository's section of `agent.toml`, then restart both `serve` and `work`. Use exact GitHub logins without the `@` prefix. Matching is case-insensitive. An omitted or empty list disables mention intake for that repository.
+
+```toml
+[repositories."example/project"]
+mention_users = ["octocat", "another-maintainer"]
+```
+
+An allowed user can write, for example, “@your-github-app please fix the empty response described above.” Use the account configured as `bot_login`. For an App named `your-github-app[bot]`, either `@your-github-app` or `@your-github-app[bot]` works. Tag the agent in an open issue or PR description, a conversation comment, a submitted PR review or an inline review comment. Editing your own message to add the tag also starts a task. The worker checks the original message again before publishing. To replace a pending request, withdraw it and tag the agent in a new message. The listener uses signed webhooks and requires the event subscriptions in step 4.
+
+The worker passes the tagged message to the configured coding backend with the title, description and recent conversation. For a PR it also includes review and diff excerpts and works from the PR head. Issue mentions can start work without assignment and respect configured label and dependency gates. Shadow mode saves the verified patch locally. In canary mode an issue mention opens a PR, and a PR mention updates its same-repository feature branch. For a fork or a default branch the agent posts a link to a verified commit for cherry-picking.
+
+Run `status --repo example/project` to find a mention's delivery ID. Select that job with `--repo example/project --delivery ID` for `status`, `pause`, `retry` or `resume`.
+
+To use the Codex CLI as the model for one task, start your message with the configured bot handle followed by `--codex`.
+
+```text
+@your-github-app --codex fix the empty response described above.
+```
+
+The same mention allowlist applies. The prefix selects Codex for every model call in that task, including Harness2 proposal and refinement calls. Ordinary mentions and assignments use the configured model routes. See the [Codex CLI gateway setup](docs/model-gateway.md#codex-cli-for-a-tagged-task).
+
 ## Use a dedicated GitHub account
 
 The worker can use an existing GitHub CLI login for a dedicated account with access to the configured repositories. Set the top-level `github_auth` to `"named-account"` and `bot_login` to the account's GitHub login. `installation_id` is required only in App mode. Set `GH_CONFIG_DIR` in the controller service to the dedicated, existing GitHub CLI configuration directory. Place `gh` on the service's `PATH` or set `github_cli` to its absolute executable path. The worker selects the configured account on `github.com` and checks `/user` before polling or leasing work. Set the repository's `worker_runtime` to the Docker runtime installed on the worker host if it differs from `runsc`. [GitHub CLI account selection](https://cli.github.com/manual/gh_auth_token)

@@ -28,6 +28,9 @@ from .intake import adoptable_pull, eligible, maintainer
 from .harness2_adapter import base_guidance
 from .issue_context import issue_source_context
 from .issue_clarification import post_question
+from .mention_context import build_mention_context
+from .mention_task import MentionTask
+from .mentions import codex_request
 from .publish import (
     BranchUpdate,
     ClosedPull,
@@ -37,7 +40,7 @@ from .publish import (
     StaleHead,
     TargetMoved,
 )
-from .providers import MODEL_ID, PUBLIC_ALIASES
+from .providers import CODEX_ROUTE, MODEL_ID, PUBLIC_ALIASES
 from .rebase import (
     BOT_IDENTITY,
     RebaseConflict,
@@ -76,7 +79,7 @@ def _log_candidate_rejection(job, error, parent):
     candidate = error.candidate
     provider = getattr(candidate, "route", None)
     model = getattr(candidate, "configured_model", None)
-    if provider not in PUBLIC_ALIASES:
+    if provider not in PUBLIC_ALIASES and provider != CODEX_ROUTE:
         provider = model = None
     if not isinstance(model, str) or not MODEL_ID.fullmatch(model):
         model = None
@@ -387,13 +390,18 @@ class Controller:
             job["data"]["pause_reason"] = str(error)
             self.store.save(job, "paused")
         except ClosedPull:
-            self.store.save(job, "complete")
+            self.store.save(job, "cancelled" if job.get("kind") == "mention" else "complete")
 
     def _run(self, job):
         data = job["data"]
         repo, issue = job["repo"], job["issue"]
         api, store, cfg = self.api, self.store, self.config
-        pull_checks = cfg.get("pull_checks", {}).get(str(data.get("pull")), [])
+        mention = MentionTask(self, job) if job.get("kind") == "mention" else None
+        codex_text = codex_request(mention.mention["body"], self.bot_login) if mention else None
+        if mention:
+            issue = mention.number
+        pull_number = issue if mention and mention.is_pull else data.get("pull")
+        pull_checks = cfg.get("pull_checks", {}).get(str(pull_number), [])
         if pull_checks:
             if not isinstance(pull_checks, list) or not all(
                 isinstance(cmd, list)
@@ -423,7 +431,9 @@ class Controller:
 
         def authorize():
             store.check(job)
-            if adopted:
+            if mention:
+                mention.authorize()
+            elif adopted:
                 read_pull()
                 for source_issue in data.get("assignment_issues", ()):
                     current = api.rest("GET", f"/repos/{repo}/issues/{source_issue}")
@@ -457,6 +467,10 @@ class Controller:
             question = data["issue_question"]
             if cfg.get("mode", "shadow") == "shadow":
                 store.save(job, "shadow_complete")
+                return
+            if mention:
+                mention.reply(journal, question["text"] + "\n\nTag me again with your answer.")
+                store.save(job, "complete")
                 return
             question["comment_id"] = post_question(
                 api, journal, authorize, repo, issue, question, self.bot_login
@@ -508,6 +522,7 @@ class Controller:
                     known_threads=data["threads"],
                     seen=data["seen"],
                     adopted_at=data["adopted_at"] if adopted else None,
+                    **({"reserve_mentions": True} if "mention_users" in cfg else {}),
                 )
             except StaleHead as error:
                 raise TargetMoved(
@@ -654,9 +669,19 @@ class Controller:
                 path = Path(tmp)
                 git(path, "init", "-q", "--template=")
                 pull = data["pull"] if stage == "repair" else None
-                latest = publisher.target(repo, data["base"], pull)
+                def current_target():
+                    if mention and mention.is_pull:
+                        return mention.pull_target()
+                    return publisher.target(repo, data["base"], pull)
+
+                latest = current_target()
                 identity = getattr(api, "commit_identity", None) or BOT_IDENTITY
                 prepared = data.get("prepared")
+                if mention and mention.is_pull and prepared and prepared["sync"]["target"] != dataclasses.asdict(latest):
+                    data.pop("prepared")
+                    data.pop("draft_checkpoints", None)
+                    store.save(job)
+                    prepared = None
                 previous_base = None
                 if pull is not None:
                     previous_base = (
@@ -694,9 +719,13 @@ class Controller:
                     parent = origin or target.sha
                     api.fetch(repo, path, parent)
                 git(path, "checkout", "--detach", "--force", parent)
-                guides = git(path, "ls-tree", "--name-only", parent).splitlines()
+                guide_commit = parent
+                if mention and mention.is_pull:
+                    guide_commit = mention.subject["base"]["sha"]
+                    api.fetch(repo, path, guide_commit)
+                guides = git(path, "ls-tree", "--name-only", guide_commit).splitlines()
                 guide = (
-                    git(path, "show", parent + ":AGENTS.md").decode(errors="replace")
+                    git(path, "show", guide_commit + ":AGENTS.md").decode(errors="replace")
                     if b"AGENTS.md" in guides
                     else ""
                 )
@@ -713,6 +742,15 @@ class Controller:
                         if failures
                         else data.get("last_error")
                     )
+                    if mention:
+                        return build_mention_context(
+                            api, repo, mention.mention, mention.subject,
+                            request_text=codex_text,
+                            extra_instructions=FIRST_PR_REGRESSION_INSTRUCTIONS if first_pr_regression else "",
+                            repository_guide=guide,
+                            previous_failure=previous or "",
+                            issue_source=issue_source_context(path, parent, mention.mention["body"]),
+                        )
                     return build_task_context(
                         instructions,
                         repository_guide=guide,
@@ -749,7 +787,9 @@ class Controller:
                 first_pr_regression = (
                     stage == "implement"
                     and first_pr_test_runner(checks, cfg.get("regression_runner", ()))
-                    and (data.get("bug_labeled") or reproducible_bug(data["title"], data["body"]))
+                    and (data.get("bug_labeled") or reproducible_bug(
+                        data["title"], mention.mention["body"] if mention else data["body"]
+                    ))
                 )
                 try:
                     regression_base, regression_edit_path = (
@@ -1025,6 +1065,7 @@ class Controller:
                         parent,
                         context.instructions,
                         checks,
+                        use_codex=codex_text is not None,
                         protected_paths=tuple(cfg.get("protected_paths", ())),
                         repository_guidance=cfg.get("reviewed_guidance", ""),
                         excluded_models=excluded,
@@ -1070,7 +1111,7 @@ class Controller:
                     )
 
                     try:
-                        if publisher.target(repo, data["base"], pull) != target:
+                        if current_target() != target:
                             raise TargetMoved("target ref changed before editing")
                         if (
                             pull is not None
@@ -1197,7 +1238,7 @@ class Controller:
                             target,
                             identity,
                             previous_base,
-                            adopted=adopted,
+                            adopted=adopted or bool(mention and mention.is_pull),
                         ),
                         "summary": pull_summary(
                             data["title"],
@@ -1245,7 +1286,12 @@ class Controller:
                     data.pop("draft_checkpoints", None)
                     store.save(job)
                 prepared = data["prepared"]
-                latest = publisher.target(repo, data["base"], pull)
+                latest = current_target()
+                if mention and mention.is_pull and latest != target:
+                    # A different PR head changes the task input. Obtain fresh context and rerun.
+                    data.pop("prepared", None)
+                    store.save(job, "queued")
+                    return
                 published_head = publisher.branch_head(repo, branch)
                 if pull is not None and published_head not in {origin, prepared["sha"]}:
                     del data["prepared"]
@@ -1286,6 +1332,7 @@ class Controller:
                         parent,
                         context.instructions,
                         checks,
+                        use_codex=codex_text is not None,
                         protected_paths=tuple(cfg.get("protected_paths", ())),
                         repository_guidance=cfg.get("reviewed_guidance", ""),
                         test_update=current_test_update(),
@@ -1389,6 +1436,11 @@ class Controller:
                     store.save(job, "shadow_complete")
                     return
                 ci_evidence = []
+                if mention and mention.is_pull:
+                    result_branch = mention.publish_pull_change(publisher, journal, path, target, prepared)
+                    data.update(stage="complete", last_commit=sha, branch=result_branch)
+                    store.save(job, "complete")
+                    return
                 if stage == "implement":
                     published = publisher.publish(
                         PublishRequest(
@@ -1407,6 +1459,10 @@ class Controller:
                             target=target,
                         )
                     )
+                    if mention:
+                        data.update(pull=published.number, stage="complete", last_commit=sha)
+                        store.save(job, "complete")
+                        return
                     data.update(pull=published.number, stage="watch")
                 else:
                     def require_current_feedback():

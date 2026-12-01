@@ -8,6 +8,7 @@ from urllib.parse import quote
 from .github import GitHubError, validate_repository
 from .first_pr import has_bug_label
 from .issue_clarification import maintainer_answer
+from .mentions import mention_users
 
 
 _CLOSING_REFERENCE = re.compile(
@@ -123,6 +124,11 @@ def eligible(api, repo, issue, bot_login, label=None):
         for assignee in issue.get("assignees", ())
     }:
         return False
+    return issue_ready(api, repo, issue, label)
+
+
+def issue_ready(api, repo, issue, label=None):
+    """Both assignment and mention jobs respect label and dependency gates."""
     if label and label not in {x["name"] for x in issue.get("labels", ())}:
         return False
     if label:
@@ -144,6 +150,7 @@ def eligible(api, repo, issue, bot_login, label=None):
 def reconcile(api, store, repo, config):
     label = config.get("label")
     bot_login = config.get("assignee") or config.get("bot_login")
+    allowed_mentions = mention_users(config)
     params = {"state": "open", "assignee": bot_login}
     if label:
         params["labels"] = label
@@ -158,7 +165,8 @@ def reconcile(api, store, repo, config):
         question = store.waiting_issue_question(repo, number)
         if question:
             answer = maintainer_answer(
-                api, repo, number, question, config["bot_login"], maintainer
+                api, repo, number, question, config["bot_login"], maintainer,
+                **({"reserve_mentions": True} if "mention_users" in config else {}),
             )
             if answer:
                 store.refresh_issue(repo, number, issue, answer=answer, bug_label=bug_label)
@@ -190,6 +198,7 @@ def reconcile(api, store, repo, config):
                 "threads": [],
                 "stage": "implement",
             },
+            mention_users=allowed_mentions,
         )
     # A filtered list can lag a reassignment. Confirm missing jobs individually
     # before fencing them, and never infer cancellation from an incomplete scan.

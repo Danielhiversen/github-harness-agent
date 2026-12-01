@@ -8,7 +8,9 @@ mode = "shadow"
 backend = "plain"
 base = "main"
 # assignee = "assignable-account"  # Defaults to bot_login; may differ from App author.
-# Optional extra gate; assignment to the selected account is always required.
+# Exact human GitHub logins allowed to start coding tasks by tagging bot_login.
+# mention_users = ["octocat", "another-maintainer"]
+# Optional maintainer-applied label for issue tasks, including mentions.
 # label = "agent:ready"
 # Label that selects regression proof for a bug, independently of assignment.
 # bug_label = "bug"

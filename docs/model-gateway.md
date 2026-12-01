@@ -53,6 +53,19 @@ uv run python -m github_harness_agent.providers import \
 
 The incumbent snapshot covers the six web routes, eight reusable catalog aliases, and three active Super Agent routes observed on November 18, 2026. The web profile uses `allowedModels` to order subagent choices. The active Super Agent profile defines a default and contains no ordered fallback setting.
 
+### Codex CLI for a tagged task
+
+Install the Codex CLI on the model gateway host and authenticate it as the account that runs the gateway. Put `codex` on that account's `PATH` or set `MODEL_GATEWAY_CODEX_CLI` to its absolute executable path. If the service uses a dedicated `CODEX_HOME`, log in with that directory set. Check the installation and login from the same service environment.
+
+```sh
+codex --version
+codex login status
+```
+
+After updating the gateway and agent services, an allowlisted GitHub user can start a message with `@your-github-app --codex` to use the CLI's default model and that account's quota for one task. The gateway sends the tagged request, thread context, and subsequent harness tool results to Codex. The harness executes the requested repository operations and verification checks in its existing worker. If Codex is unavailable, the task follows the existing provider retry policy. Ordinary mentions and assignments continue to use the deployments configured above.
+
+Use a CLI build that supports `codex exec --output-schema`, `--ignore-user-config`, `--ignore-rules`, and named permission profiles. Each model turn runs in a temporary, read-only workspace. The gateway enforces the turn deadline and records the CLI's reported token usage. When the harness supplies an output token limit, the gateway checks it after generation, so an oversized response can still consume quota. [Codex noninteractive mode](https://developers.openai.com/codex/noninteractive/) · [Codex permission profiles](https://developers.openai.com/codex/permissions/)
+
 ## Initial live validation
 
 On November 17, 2026, `ollama-local/qwen2.5-coder:7b` passed basic chat through the gateway adapter. It returned no structured tool calls on two prompts through the OpenAI-compatible endpoint and one prompt through the native Ollama endpoint. The incumbent Ollama server did not have `gemma4:26b` installed. Cloud routes still require deployment-specific live validation.

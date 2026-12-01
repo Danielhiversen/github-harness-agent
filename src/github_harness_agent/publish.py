@@ -140,7 +140,7 @@ class Publisher:
         if target is not None and self.target(repo, target.ref, pull) != target:
             raise TargetMoved("target ref changed before the GitHub write")
 
-    def _ensure_branch(self, request: PublishRequest) -> str:
+    def _ensure_branch(self, request: PublishRequest, before_write=None) -> str:
         key = f"ref:{request.repo}:{request.branch}"
         entry = self.journal.get(key)
         intent = {"ref": f"refs/heads/{request.branch}", "sha": request.base_sha}
@@ -167,6 +167,8 @@ class Publisher:
             self.journal.begin(key, intent)
         self.authorize()
         self._check_target(request.target, request.repo)
+        if before_write is not None:
+            before_write()
         try:
             self.github.rest("POST", f"/repos/{request.repo}/git/refs", json=intent)
         except GitHubError:
@@ -229,14 +231,14 @@ class Publisher:
         self.journal.finish(key, {"sha": update.commit})
         return update.commit
 
-    def publish(self, request: PublishRequest) -> PublishedPull:
+    def publish_branch(self, request: PublishRequest, *, before_write=None) -> None:
         self.authorize()
         repo = validate_repository(request.repo)
         if request.issue <= 0 or request.branch == request.base:
             raise ValueError("an issue pull request requires a separate branch")
         if request.ready and not request.checks:
             raise ValueError("a ready pull request requires verification evidence")
-        expected_head = self._ensure_branch(request)
+        expected_head = self._ensure_branch(request, before_write)
         self.advance(
             BranchUpdate(
                 repo,
@@ -246,8 +248,13 @@ class Publisher:
                 request.commit,
                 target=request.target,
                 verified_parent=request.base_sha,
-            )
+            ),
+            before_write=before_write,
         )
+
+    def publish(self, request: PublishRequest) -> PublishedPull:
+        self.publish_branch(request)
+        repo = request.repo
         pull = self._ensure_pull(request)
         if pull["state"] != "open":
             raise ClosedPull("pull request is closed")

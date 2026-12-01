@@ -1,14 +1,19 @@
 """Post and recover clarification questions on assigned issues."""
 
 from .github import GitHubError
+from .mentions import has_mention
 
 
 def post_question(api, journal, authorize, repo, issue, question, bot_login):
     key = question["key"]
     marker = f"<!-- github-harness-agent:issue-question:{key} -->"
+    text = f"{question['text']}\n\nA maintainer can reply here or update the issue description."
+    return post_once(api, journal, authorize, repo, issue, bot_login, f"issue-question:{key}", marker, text)
+
+
+def post_once(api, journal, authorize, repo, issue, bot_login, journal_key, marker, text):
     path = f"/repos/{repo}/issues/{issue}/comments"
-    body = f"{question['text']}\n\nA maintainer can reply here or update the issue description.\n\n{marker}"
-    journal_key = f"issue-question:{key}"
+    body = f"{text}\n\n{marker}"
     journal.begin(journal_key, {"path": path, "body": body})
     if previous := journal.get(journal_key).get("result"):
         return previous["id"]
@@ -35,7 +40,7 @@ def post_question(api, journal, authorize, repo, issue, question, bot_login):
     return comment["id"]
 
 
-def maintainer_answer(api, repo, issue, question, bot_login, authorized):
+def maintainer_answer(api, repo, issue, question, bot_login, authorized, *, reserve_mentions=False):
     for comment in api.paginate(f"/repos/{repo}/issues/{issue}/comments"):
         if comment["id"] <= question["comment_id"]:
             continue
@@ -44,6 +49,7 @@ def maintainer_answer(api, repo, issue, question, bot_login, authorized):
         body = (comment.get("body") or "").strip()
         if (
             body
+            and not (reserve_mentions and has_mention(comment.get("body"), bot_login))
             and login
             and login.casefold() != bot_login.casefold()
             and user.get("type") != "Bot"

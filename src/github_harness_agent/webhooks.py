@@ -1,16 +1,20 @@
 import hashlib
 import hmac
 import json
+from collections.abc import Mapping
 
 from fastapi import FastAPI, HTTPException, Request
 
 from .ci import webhook_ci_failure
+from .mentions import extract_mention, mention_users
 from .store import Store
 
 
-def create_app(store: Store, secret: bytes, repositories: set[str]):
+def create_app(store: Store, secret: bytes, repositories, bot_login=None):
     if not secret:
         raise ValueError("A webhook secret is required")
+    configs = repositories if isinstance(repositories, Mapping) else dict.fromkeys(repositories, {})
+    allowlists = {repo: mention_users(cfg) for repo, cfg in configs.items()}
     app = FastAPI()
 
     @app.post("/webhook", status_code=202)
@@ -30,13 +34,26 @@ def create_app(store: Store, secret: bytes, repositories: set[str]):
             repo = payload.get("repository", {}).get("full_name")
         except (ValueError, AttributeError):
             raise HTTPException(400)
-        failure = webhook_ci_failure(event, payload) if repo in repositories else None
+        if not isinstance(repo, str) or repo not in configs:
+            return {"received": True}
+        payload.pop("_agent_mention", None)
+        installation_id = configs[repo].get("installation_id")
+        installation = payload.get("installation")
+        if "installation" not in payload or installation_id is None or (
+            isinstance(installation, dict) and type(installation.get("id")) is int
+            and installation["id"] == installation_id
+        ):
+            mention = extract_mention(event, payload, bot_login, allowlists[repo])
+            if mention:
+                payload["_agent_mention"] = mention
+        failure = webhook_ci_failure(event, payload)
         if failure:
             store.receive(
                 delivery, event, {"repository": {"full_name": repo}}, ci_failure=failure
             )
-        elif repo in repositories and (
-            event in {"issues", "pull_request", "pull_request_review", "pull_request_review_comment"}
+        elif (
+            "_agent_mention" in payload
+            or event in {"issues", "pull_request", "pull_request_review", "pull_request_review_comment"}
             or event == "issue_comment" and (
                 (payload.get("issue") or {}).get("pull_request")
                 or payload.get("action") == "created"

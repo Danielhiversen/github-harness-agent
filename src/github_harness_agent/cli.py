@@ -12,6 +12,7 @@ import uvicorn
 
 from .activity import control, status
 from .intake import adopt_open_pulls, reconcile
+from .mentions import mention_users
 from .store import PROVIDER_EXHAUSTED, LeaseLost, Store
 from .webhooks import create_app
 
@@ -19,6 +20,8 @@ from .webhooks import create_app
 _EXCLUDED_MODELS = "all eligible models excluded"
 _PROVIDER_REASONS = {
     _EXCLUDED_MODELS,
+    "Codex CLI unavailable",
+    "Codex CLI exited unsuccessfully",
     "account or model ineligible",
     "authenticated gateway request failed",
     "deadline exceeded",
@@ -28,6 +31,7 @@ _PROVIDER_REASONS = {
     "malformed request or upstream response",
     "missing endpoint or credentials",
     "model unavailable",
+    "output token limit exceeded",
     "rate limited",
     "request in progress",
     "temporarily unavailable",
@@ -123,7 +127,7 @@ def run_worker(store, config, once=False, *, pull: tuple[str, int] | None = None
         ReviewRoundExhausted,
     )
     from .github import GitHubApp, GitHubNamedAccount
-    from .providers import ModelGatewayClient, ProviderExhausted, load_manifest
+    from .providers import CODEX_ROUTE, ModelGatewayClient, ProviderExhausted, load_manifest
 
     repositories = config["repositories"]
     if pull is not None:
@@ -138,6 +142,7 @@ def run_worker(store, config, once=False, *, pull: tuple[str, int] | None = None
     defaults = Limits()
     limits = {}
     for repo, cfg in repositories.items():
+        mention_users(cfg)
         model_requests = _configured_limit(
             repo, cfg, "model_requests", defaults.model_requests, 256
         )
@@ -179,6 +184,7 @@ def run_worker(store, config, once=False, *, pull: tuple[str, int] | None = None
     manifest = load_manifest()
     aliases = {
         "gateway",
+        CODEX_ROUTE,
         *manifest["web"],
         *manifest["catalog"],
         *manifest.get("superagent", {}).get("providers", {}),
@@ -326,6 +332,7 @@ def main():
     target = parser.add_mutually_exclusive_group()
     target.add_argument("--pull", type=int, help="Pull request number")
     target.add_argument("--issue", type=int, help="Assigned issue number for status and operator controls")
+    target.add_argument("--delivery", help="GitHub delivery ID for a mention job")
     parser.add_argument(
         "command",
         choices=[
@@ -342,18 +349,17 @@ def main():
     args = parser.parse_args()
     pull = None
     number = args.issue if args.issue is not None else args.pull
-    targeted = args.repo is not None or number is not None
+    targeted = args.repo is not None or number is not None or args.delivery is not None
     if args.command in {"pause", "retry", "resume"} or targeted:
         if (
             not args.repo
-            or number is None
-            and args.command != "status"
+            or (number is None and not args.delivery and args.command != "status")
             or (number is not None and not 0 < number <= 2**63 - 1)
-            or (args.command == "once" and args.issue is not None)
+            or (args.command == "once" and args.pull is None)
             or args.command not in {"once", "status", "pause", "resume", "retry"}
         ):
             parser.error(
-                "Use --repo and a positive --issue or --pull number for job controls. "
+                "Use --repo and --issue, --pull or --delivery for job controls. "
                 "Targeted once requires --repo and --pull."
             )
         if args.pull is not None:
@@ -367,7 +373,8 @@ def main():
         app = create_app(
             store,
             os.environ["GITHUB_WEBHOOK_SECRET"].encode(),
-            set(config["repositories"]),
+            config["repositories"],
+            bot_login=config["bot_login"],
         )
         uvicorn.run(
             app, host=config.get("host", "127.0.0.1"), port=config.get("port", 8080)
@@ -375,12 +382,12 @@ def main():
     elif args.command in {"status", "pause", "retry", "resume"}:
         if args.command != "status":
             try:
-                control(store, args.repo, args.pull, args.command, issue=args.issue)
+                control(store, args.repo, args.pull, args.command, issue=args.issue, delivery=args.delivery)
             except ValueError as error:
                 parser.error(str(error))
-        rows = list(status(store, args.repo, args.pull, issue=args.issue))
-        if number is not None and not rows:
-            parser.error("No tracked job for the selected issue or pull request")
+        rows = list(status(store, args.repo, args.pull, issue=args.issue, delivery=args.delivery))
+        if (number is not None or args.delivery is not None) and not rows:
+            parser.error("No tracked job for the selected issue, pull request or delivery")
         for row in rows:
             print(json.dumps(row))
     elif args.command == "fence":
