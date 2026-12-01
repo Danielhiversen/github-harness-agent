@@ -8,10 +8,10 @@ import json
 import logging
 import re
 import time
-from collections import Counter
+from collections import Counter, OrderedDict
+from copy import deepcopy
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
-import functools
 from math import isfinite
 from textwrap import dedent
 
@@ -77,7 +77,7 @@ from .review_definitions import (
     visible_nested_definitions,
 )
 from .review_guard_probe import stock_guard_diagnostic
-from .review_fixture_audit import audit_fixture_requests, explicit_fixture_requests
+from .review_fixture_audit import FixtureAudit, audit_fixture_requests, explicit_fixture_requests
 from .review_guard_order import swap_traced_filters
 from .review_parameter_use import (
     iteration_argument_owner,
@@ -1223,6 +1223,10 @@ class _PrivateCheckOutputExceeded(CommandOutputExceeded):
     """A configured check exceeded its output limit on a private proposal."""
 
 
+class _SolverNoProgress(_CandidateOutputError):
+    """The specialized solver ran without finding a verified improvement."""
+
+
 def evidence(
     executor,
     task,
@@ -1336,6 +1340,43 @@ def evidence(
                         "A review verification command could not execute"
                     )
         return failures
+
+
+def _attempt_diagnostics(baseline, operator_cases):
+    """Reuse private diagnostic evidence only inside one solver attempt."""
+    cache = OrderedDict()
+    baseline_digest = hashlib.sha256(baseline).digest()
+
+    def observe(executor, task, archive, budget, patch, commands, **options):
+        if options.get("on_staged") is not None or options.get("check_results") is not None:
+            return evidence(executor, task, archive, budget, patch, commands,
+                            visible_operator_cases=operator_cases, **options)
+        budget.remaining()
+        runner = executor.verification_runner
+        output_names = ("pytest_runs", "static_runs", "unused_import_checks", "test_check_labels")
+        buffers = {
+            name: type(options[name])()
+            for name in output_names if options.get(name) is not None
+        }
+        digest = baseline_digest if archive is baseline else hashlib.sha256(archive).digest()
+        key = (
+            id(task), digest, hashlib.sha256(patch).digest(), tuple(commands), id(runner),
+            getattr(runner, "image", None), getattr(runner, "runtime", None),
+            getattr(runner, "network", None), tuple(buffers), bool(options.get("private_proposal")),
+        )
+        if key not in cache:
+            failures = evidence(executor, task, archive, budget, patch, commands,
+                                visible_operator_cases=operator_cases, **{**options, **buffers})
+            cache[key] = failures, buffers
+            if len(cache) > 12:
+                cache.popitem(last=False)
+        cache.move_to_end(key)
+        failures, outputs = deepcopy(cache[key])
+        for name, output in outputs.items():
+            options[name].update(output)
+        return failures
+
+    return observe
 
 
 def source_excerpt(source, target, max_chars=16000):
@@ -1863,7 +1904,16 @@ def _proposal_messages(
     )
 
     def with_sources(items):
-        source = "\n".join(f"FILE {name}\n{content}" for name, content in items if content)
+        quoted_focus = show_nested_names(path, focus)
+        sections = []
+        for name, content in items:
+            if not content:
+                continue
+            if (name == path and len(quoted_focus) >= 120 and quoted_focus == focus
+                    and content.count(focus) == 1):
+                content = content.replace(focus, "[Exact source appears in the focused excerpt above.]")
+            sections.append(f"FILE {name}\n{content}")
+        source = "\n".join(sections)
         return [
             {
                 "role": "system",
@@ -3036,7 +3086,19 @@ def _private_repair_context(current, repair):
     )
 
 
+def _deduplicate_operator_checks(task):
+    unique_operator = tuple(dict.fromkeys(task.pull_checks))
+    checks = []
+    for command in task.checks:
+        if command not in unique_operator or command not in checks:
+            checks.append(command)
+    if unique_operator == task.pull_checks and tuple(checks) == task.checks:
+        return task
+    return replace(task, pull_checks=unique_operator, checks=tuple(checks))
+
+
 def solve(executor, task, archive, budget, version):
+    task = _deduplicate_operator_checks(task)
     review = task.review_recovery
     pinned_ancestor = bool(task.regression_base and task.regression_archive)
     production_regression = bool(
@@ -3169,7 +3231,7 @@ def solve(executor, task, archive, budget, version):
     commands = tuple(dict.fromkeys((*task.pull_checks, *task.checks)))
     assertions = operator_assertions(fixtures, review_recovery.OPERATOR_CHECK_ROOT)
     operator_cases = _operator_case_names(fixtures)
-    review_evidence = functools.partial(evidence, visible_operator_cases=operator_cases)
+    review_evidence = _attempt_diagnostics(archive, operator_cases)
     patch = patch_for(original, current)
     pytest_runs = {}
     failures = review_evidence(executor, task, archive, budget, patch, commands, pytest_runs=pytest_runs)
@@ -4750,7 +4812,12 @@ def solve(executor, task, archive, budget, version):
     stock_fixtures = {}
     mock_diagnostics = {}
     counter_sites = {}
-    max_proposals = min(36, budget.model_requests_remaining())
+    remaining_proposals = budget.model_requests_remaining()
+    if (task.review_solver_fallback is True and not review.test_only
+            and not (task.regression_base or task.regression_edit_path or task.test_update)
+            and remaining_proposals > 2):
+        remaining_proposals -= 2
+    max_proposals = min(36, remaining_proposals)
     editor = actor
     submitted = 0
     pending = {}
@@ -7032,19 +7099,28 @@ def solve(executor, task, archive, budget, version):
                         test_syntax = ast.dump(ast.parse(next_draft))
                         coverage_revision = test_checkout_digest, hashlib.sha256(test_syntax.encode()).digest()
                     missing = known_fixture_omissions.get(coverage_revision, ())
+                    audit = FixtureAudit("missing", missing) if missing else FixtureAudit("skipped")
                     if (
                         fixture_requests
                         and not missing
                         and (known_fixture_omissions or submitted < max_proposals)
                         and budget.model_requests_remaining() >= (1 if known_fixture_omissions else 3)
                     ):
-                        missing = audit_fixture_requests(
+                        audit = audit_fixture_requests(
                             executor, budget, fixture_requests, new_path, next_draft,
                             next_case_runs.get("focused"),
                         )
                         route_trace, usage = budget.route_usage()
                         result = replace(result, route_trace=route_trace, usage=usage)
+                    missing = audit.missing
                     if not missing:
+                        if fixture_requests:
+                            refinement = result.refinement
+                            result = replace(result, refinement=replace(
+                                refinement, stages=(*refinement.stages, {
+                                    "stage": "fixture_audit", "outcome": audit.status,
+                                }),
+                            ))
                         return result
                     known_fixture_omissions[coverage_revision] = missing
                     next_diagnostic = (
@@ -7509,7 +7585,7 @@ def solve(executor, task, archive, budget, version):
     if patch and (submitted >= max_proposals or not budget.model_requests_remaining()):
         budget.exhaust_review_round(editor)
     budget.reject(
-        _CandidateOutputError(
+        _SolverNoProgress(
             "Review solver could not complete a repair; outstanding checks still fail"
         ),
         editor,

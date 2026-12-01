@@ -22,6 +22,12 @@ def replay_snapshot(monkeypatch, case, arm):
             calls.append(snapshot)
             return SimpleNamespace(patch=b"fixture patch")
 
+        def answer(self, snapshot, checkout):
+            from github_harness_agent.answers import Citation, VerifiedAnswer
+
+            calls.append(snapshot)
+            return VerifiedAnswer("The retry ends here.", (Citation("retry.py", 1, 1, "break"),), snapshot.base_sha)
+
     monkeypatch.setattr(replay_worker, "PlainExecutor", Executor)
     monkeypatch.setattr(replay_worker, "Harness2Executor", Executor)
     monkeypatch.setattr(replay_worker.ModelGatewayClient, "from_env", lambda: None)
@@ -37,6 +43,25 @@ def test_replay_uses_the_verification_image_that_contains_the_adapter(tmp_path, 
                 instructions="Fix ordering", worker_image="editor", verification_image="verification",
                 regression_runner=["/opt/go-regression"], checks=[["go", "test", "./..."]])
     replay_snapshot(monkeypatch, case, "plain")
+
+
+def test_answer_replay_preserves_reviewed_guidance_and_codex_route(tmp_path, monkeypatch, capsys):
+    case = dict(
+        lane="answer", checkout=str(tmp_path), base_sha="a" * 40, repository="owner/project",
+        instructions="Why does retry stop?", labels=["bug"], worker_image="editor",
+        reviewed_guidance="Reviewer-approved guidance", repository_guide="Pinned AGENTS file",
+        use_codex=True, checks=[["python", "-m", "pytest"]],
+    )
+    snapshot = replay_snapshot(monkeypatch, case, "harness2")
+    assert snapshot.answer_only and snapshot.use_codex and not snapshot.require_new_tests
+    assert snapshot.repository_guidance == "Reviewer-approved guidance"
+    assert snapshot.context.read("repository", 1)["content"] == "Pinned AGENTS file"
+    artifact = json.loads(capsys.readouterr().out)
+    assert artifact == {
+        "text": "The retry ends here.", "head": case["base_sha"], "citations": [
+            {"path": "retry.py", "start": 1, "end": 1, "quote": "break"},
+        ],
+    }
 
 
 def test_replay_rejects_a_string_runner(tmp_path, monkeypatch):

@@ -182,8 +182,12 @@ def test_budget_retries_reported_413_once_with_smaller_context():
         def complete(self, *, messages, **kwargs):
             lengths.append(wire_size(messages))
             if len(lengths) == 1:
-                raise ProviderExhausted(None, {"test": "upstream HTTP 413"})
-            return Completion("done", (), "test", "model", "coding", {})
+                raise ProviderExhausted(
+                    None, {"test": "upstream HTTP 413"}, usage={"input_tokens": 3}
+                )
+            return Completion("done", (), "test", "model", "coding", {
+                "input_tokens": 2, "output_tokens": 1,
+            })
 
     gateway = Gateway()
     assert budget.complete(gateway, "coding", messages).content == "done"
@@ -192,6 +196,16 @@ def test_budget_retries_reported_413_once_with_smaller_context():
     assert lengths[1] < lengths[0] and lengths[1] <= 24576
     assert lengths[2] == lengths[1]
     assert not messages[1]["content"].endswith("[excerpt shortened]")
+    assert budget.route_usage()[1] == {"input_tokens": 7, "output_tokens": 2, "unmetered_attempts": 1}
+
+
+def test_review_preview_spends_its_bytes_on_the_request_and_keeps_the_full_record():
+    fields = {"body": "Use UTC", "revision": "r" * 80, "source_key": "s" * 80,
+              "owner": "review", "path": "parser.py", "line": 14, "diff_hunk": None}
+    context = build_task_context("Fix the parser", feedback=(fields,))
+    assert "Use UTC" in context.instructions and "parser.py" in context.instructions
+    assert "r" * 80 not in context.instructions and "s" * 80 not in context.instructions
+    assert json.loads(context.read("review-1", 1)["content"]) == fields
 
 
 def test_review_source_context_reads_only_named_python_files_and_uses_mapped_line():

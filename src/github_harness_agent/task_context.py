@@ -280,9 +280,10 @@ def build_task_context(
     history: Mapping[str, HistoryLoader] | None = None,
     source_context: str = "",
     issue_source: tuple[str, str] | None = None,
+    evidence_sections: Mapping[str, str] | None = None,
 ) -> TaskContext:
     sources = dict(history or {})
-    sections = {"task": instructions}
+    sections = {"task": instructions, **(evidence_sections or {})}
     preview = [excerpt(instructions, 4200)]
     for name, label, value, limit in (
         ("repository", "Repository instructions", repository_guide, 1600),
@@ -312,12 +313,12 @@ def build_task_context(
         )
         if index > 12 or len(current) != index - 1:
             continue
-        short = {
-            name: excerpt(value, {"body": 900, "diff_hunk": 800}.get(name, 300))
-            if isinstance(value, str)
-            else value
-            for name, value in item.items()
-        }
+        short = {}
+        for name in ("key", "body", "author", "path", "line", "diff_side", "diff_hunk", "outdated",
+                     "original_line", "source_preamble", "review_context"):
+            if value := item.get(name):
+                limit = {"body": 900, "diff_hunk": 800, "review_context": 700}.get(name, 300)
+                short[name] = excerpt(value, limit) if isinstance(value, str) else value
         if short != item:
             short["context_section"] = section
         if wire_size([*current, short]) <= 6200:

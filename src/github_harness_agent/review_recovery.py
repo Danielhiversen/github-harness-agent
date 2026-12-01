@@ -411,10 +411,10 @@ class ReviewRecovery:
         return RecoveryRequest(evidence, frozenset(allowed), require_test, tuple(spans))
 
 
-def plan_recovery(feedback, rejection_count, previous_failure):
+def plan_recovery(feedback, rejection_count, previous_failure, *, grouped=False):
     test_only = len(feedback) == 1 and requests_test_only_module(feedback[0].get("body") or "")
     _, production_path = authorized_regression_request(feedback) if len(feedback) == 1 else (None, None)
-    if rejection_count < 3 and not (test_only or production_path):
+    if rejection_count < 3 and not (test_only or production_path or grouped):
         return None
     notes = []
     threads = set()

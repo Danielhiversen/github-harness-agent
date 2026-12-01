@@ -212,3 +212,17 @@ def test_webhook_authenticates_strips_forged_fields_and_deduplicates(tmp_path):
     assert set(events) == {"mention", "valid-app", "existing-intake"}
     assert events["mention"]["_agent_mention"]["number"] == 3
     assert "_agent_mention" not in events["existing-intake"]
+    with store.tx() as db:
+        assert db.execute("SELECT count(*) FROM tasks WHERE kind='mention'").fetchone()[0] == 1
+
+
+def test_only_the_accepted_source_revision_is_reserved(tmp_path):
+    store = Store(tmp_path / "db")
+    body = "Please @widget-helper fix this."
+    payload = delivery("issue_comment", body, pull_comment=True)
+    payload["comment"]["updated_at"] = "2026-01-01T01:00:00Z"
+    mention = extract_mention("issue_comment", payload, BOT, {"operator"})
+    store.receive("one", "issue_comment", {**payload, "_agent_mention": mention})
+    assert store.owns_mention_revision(REPO, "comment", 49, body, "2026-01-01T01:00:00+00:00")
+    assert not store.owns_mention_revision(REPO, "comment", 49, body, "2026-01-01T02:00:00Z")
+    assert not store.owns_mention_revision(REPO, "comment", 49, body + " Again.")

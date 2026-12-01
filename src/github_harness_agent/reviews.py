@@ -3,21 +3,22 @@
 import hashlib
 import json
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 
 from .github import GitHubError, validate_repository
 from .mentions import has_mention
 from .publish import ClosedPull, Journal, StaleHead
+from .test_updates import _review_prose
 
 
 _REVIEW_STATES = {"APPROVED", "COMMENTED", "CHANGES_REQUESTED"}
 _PAGE = "pageInfo { hasNextPage endCursor }"
 _COMMENT = """
-    fullDatabaseId author { login __typename } body lastEditedAt publishedAt state diffHunk
+    fullDatabaseId author { login __typename ... on Bot { id } } body lastEditedAt publishedAt state diffHunk
     replyTo { fullDatabaseId }
-    pullRequestReview { fullDatabaseId state submittedAt author { login __typename } }
+    pullRequestReview { fullDatabaseId state submittedAt }
 """
 _REVIEW_BODIES = """
 query ReviewBodies($owner: String!, $repo: String!, $pull: Int!, $cursor: String) {
@@ -26,7 +27,7 @@ query ReviewBodies($owner: String!, $repo: String!, $pull: Int!, $cursor: String
       state headRefOid
       reviews(first: 100, after: $cursor) {
         nodes {
-          fullDatabaseId author { login __typename } body lastEditedAt submittedAt state commit { oid }
+          fullDatabaseId author { login __typename ... on Bot { id } } body lastEditedAt submittedAt state commit { oid }
         }
         PAGE
       }
@@ -84,6 +85,20 @@ class Feedback:
     revision_at: float | None = None
     parent_review: str | None = None
     review_context: str | None = None
+    source_id: str | None = None
+    source_key: str | None = None
+    revision: str | None = None
+    owner: str = "review"
+    disposition: str = "pending"
+    reason: str | None = None
+    related_keys: tuple[str, ...] = ()
+    clarifies: str | None = None
+    author_is_app: bool = False
+    clarification_key: str | None = None
+    clarification: str | None = None
+    authority_path: str | None = None
+    published_at: float | None = None
+    source_preamble: str | None = None
 
 
 ReviewItem = Feedback
@@ -96,6 +111,15 @@ class ReviewBatch:
     retry_at: datetime | None = None
     handled: tuple[Feedback, ...] = ()
 
+    def current(self, key: str, *, include_context: bool = False) -> Feedback | None:
+        """Find a revision still eligible for its selected edit."""
+        selected = next((item for item in self.items if item.key == key), None)
+        if selected is not None or not include_context:
+            return selected
+        return next((
+            item for item in self.handled if item.key == key and item.disposition == "context"
+        ), None)
+
 
 _ACKNOWLEDGMENT = re.compile(
     r"(?:thanks(?: a lot)?|thank you(?: very much)?|lgtm|looks good(?: to me)?|"
@@ -103,11 +127,110 @@ _ACKNOWLEDGMENT = re.compile(
 )
 
 
-def _review_batch(head, items, retry_at, handled=()):
+_PART = re.compile(r"(?P<indent> {0,3})(?:[-*+]|[0-9]{1,9}[.)]) {1,4}(?P<body>\S.*)")
+_FENCE = re.compile(r"(`{3,}|~{3,})(.*)")
+_PROSE_REQUEST = re.compile(
+    r"(?:(?:please|could you|can you)\s+)?"
+    r"(?:add|adjust|correct|document|ensure|fix|handle|include|keep|limit|move|preserve|"
+    r"reject|remove|rename|replace|restore|retain|return|update|use)\s+"
+    r"(?!(?:is|are|was|were|of|can|could|may|must|should)\b)\S",
+    re.IGNORECASE,
+)
+_DEPENDENT_PROSE = re.compile(
+    r"\b(?:(?:the|this|that) (?:same|preceding|above|previous|first)\b|"
+    r"(?:this|that) (?:result|change|method|approach)\b|as described above\b)", re.IGNORECASE,
+)
+
+
+def _list_parts(body):
+    lines = iter(body.splitlines())
+    opening = next((line for line in lines if line.strip()), "")
+    preamble = None
+    if opening.rstrip().endswith(":") and not _PART.fullmatch(opening):
+        preamble = opening.strip()
+        opening = next((line for line in lines if line.strip()), "")
+    first = _PART.fullmatch(opening)
+    if first is None or _FENCE.fullmatch(first["body"]):
+        return (), None
+    margin = len(first["indent"])
+    indent = first.start("body")
+    parts = []
+    current = [first["body"]]
+    fence = ""
+    after_fence = False
+    for line in lines:
+        if not line.strip():
+            current.append("")
+            continue
+        marker = _PART.fullmatch(line) if not fence else None
+        if marker and len(marker["indent"]) == margin:
+            if _FENCE.fullmatch(marker["body"]):
+                return (), None
+            parts.append("\n".join(current).rstrip("\n"))
+            current = [marker["body"]]
+            indent = marker.start("body")
+            after_fence = False
+            continue
+        leading = len(line) - len(line.lstrip(" "))
+        if not fence and leading <= margin and (
+            marker or after_fence or not current[-1] or line.lstrip().startswith(("#", ">", "<", "---"))
+        ):
+            return (), None
+        continuation = line[min(leading, indent):]
+        current.append(continuation)
+        after_fence = False
+        if delimiter := _FENCE.fullmatch(continuation.lstrip()):
+            if not fence:
+                fence = delimiter[1]
+            elif delimiter[1].startswith(fence) and not delimiter[2].strip():
+                fence = ""
+                after_fence = True
+    if fence:
+        return (), None
+    return (*parts, "\n".join(current).rstrip("\n")), preamble
+
+
+def _prose_parts(body):
+    paragraphs = re.split(r"\n(?:[^\S\n]*\n)+", body.strip("\n"))
+    if len(paragraphs) < 2 or any(
+        "\n" in paragraph or not _PROSE_REQUEST.match(paragraph) or not paragraph.rstrip().endswith((".", "?", "!"))
+        for paragraph in paragraphs
+    ):
+        return ()
+    if any(_DEPENDENT_PROSE.search(paragraph) for paragraph in paragraphs[1:]):
+        return ()
+    return tuple(paragraph.strip() for paragraph in paragraphs)
+
+
+def _review_parts(item):
+    parts, preamble = _list_parts(item.body)
+    if not parts:
+        parts = _prose_parts(item.body)
+    if len(parts) < 2:
+        return (item,)
+    if any(
+        line.lstrip().startswith(("Allow test update:", "Verify regression against:"))
+        for body in (item.body, *parts)
+        for line in _review_prose(body)
+    ):
+        return (item,)
+    return tuple(
+        replace(item, key=f"{item.key}:part:{index}", body=body, source_preamble=preamble)
+        for index, body in enumerate(parts, 1)
+    )
+
+
+def _review_batch(head, items, retry_at, handled=(), *, seen=()):
     """Ignore only whole-message acknowledgments, retaining mixed requests."""
     actionable, ignored = [], list(handled)
-    for item in items:
-        (ignored if _ACKNOWLEDGMENT.fullmatch(item.body.strip()) else actionable).append(item)
+    for source in items:
+        for item in _review_parts(source):
+            if item.key in seen:
+                continue
+            if _ACKNOWLEDGMENT.fullmatch(item.body.strip()):
+                ignored.append(replace(item, disposition="acknowledgment", reason="whole-message acknowledgment"))
+            else:
+                actionable.append(item)
     # Keep other reviews in their original order. Within a review, work on
     # current anchored findings before considering a separate body request.
     children = {}
@@ -175,16 +298,17 @@ def _digest(*values) -> str:
     ).hexdigest()
 
 
-def _author(record: dict, bot_login: str) -> str | None:
+def _author(record: dict, bot_login: str, trusted_apps: Mapping[str, str] = ()) -> str | None:
     author = record.get("author") or {}
     login = author.get("login") or ""
-    if (
-        not login
-        or login.casefold() == bot_login.casefold()
-        or login.casefold().endswith("[bot]")
-        or author.get("__typename") == "Bot"
-    ):
+    if not login or login.casefold() == bot_login.casefold():
         return None
+    if login.casefold().endswith("[bot]") or author.get("__typename") == "Bot":
+        if (
+            author.get("__typename") != "Bot" or not trusted_apps
+            or not author.get("id") or trusted_apps.get(login.casefold()) != author["id"]
+        ):
+            return None
     return login
 
 
@@ -216,8 +340,14 @@ _REVIEW_REFERENCE = re.compile(
     r"(?:pullrequestreview-|\breview\s+#)([1-9]\d*)\b",
     re.IGNORECASE,
 )
-_INLINE_CONTEXT = re.compile(r"\bI (?:found|noticed|spotted)\b", re.IGNORECASE)
-_INLINE_REFERENCE = re.compile(r"\b(?:described|documented|noted) inline\b", re.IGNORECASE)
+_INLINE_REFERENCE = re.compile(
+    r"(?:[\w -]+ )?(?:issues?|findings?|defects?|bugs?)[\w ,’-]* "
+    r"(?:described|documented|noted) inline[.!]?", re.IGNORECASE,
+)
+_SUMMARY_BACKGROUND = re.compile(
+    r"(?:I rechecked [\w -]+|The previous [\w -]+ (?:finding|issue) is fixed|"
+    r"All (?:repository )?tests passed(?: locally)?)[.!]?", re.IGNORECASE,
+)
 _COUNT_WORDS = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten")
 _COUNTED_FINDINGS = re.compile(
     r"(?:^|[.!?]\s+)\s*I (?:found|reproduced|identified|observed) "
@@ -231,18 +361,19 @@ _SEPARATE_BODY_REQUEST = re.compile(
     r"(?:add|remove|fix|change|use|make|preserve|update|handle|reject)\b",
     re.IGNORECASE | re.MULTILINE,
 )
-_BODY_REQUEST = re.compile(
-    r"\b(?:please|should|must|can you|could you|add|remove|fix|change|use|make|preserve|update|handle|reject)\b",
-    re.IGNORECASE,
-)
-
-
 def _summarizes_threads(body, thread_count):
     if not thread_count or _SEPARATE_BODY_REQUEST.search(body):
         return False
-    if _INLINE_REFERENCE.search(body):
+    sentences = [
+        sentence for sentence in re.split(r"(?<=[.!?])\s+|\n", body.strip())
+        if sentence and not _SUMMARY_BACKGROUND.fullmatch(sentence.strip())
+    ]
+    if len(sentences) != 1:
+        return False
+    statement = sentences[0].strip()
+    if _INLINE_REFERENCE.fullmatch(statement):
         return True
-    match = _COUNTED_FINDINGS.search(body)
+    match = _COUNTED_FINDINGS.fullmatch(statement)
     if not match:
         return False
     count = match["count"].casefold()
@@ -251,8 +382,8 @@ def _summarizes_threads(body, thread_count):
     )
 
 
-def _prior_review_replies(conversation, reviews, candidates, bot_login):
-    """Match replies by review reference or a verified account's follow-up review."""
+def _prior_review_replies(conversation, reviews, bot_login):
+    """Match only a verified account's explicit review references."""
     replies = {}
     for comment in conversation:
         login = (comment.get("user") or {}).get("login", "")
@@ -277,16 +408,7 @@ def _prior_review_replies(conversation, reviews, candidates, bot_login):
             or not _ADDRESSING_REVIEW.match((review.get("body") or "").strip())
         ):
             continue
-        previous = [
-            (when, identifier)
-            for identifier, original in candidates.items()
-            if (when := _review_revision(original))
-            and when < posted
-            and _review_commit(original)
-            and _review_commit(original) != commit
-        ]
-        if previous:
-            _, identifier = max(previous)
+        for identifier in _REVIEW_REFERENCE.findall(review["body"]):
             if identifier not in replies or posted > replies[identifier]:
                 replies[identifier] = posted
     return replies
@@ -305,7 +427,7 @@ def _next(connection: dict, previous: set[str]) -> str | None:
 
 def _threads(github, connection):
     for thread in connection["nodes"]:
-        if not thread or thread["isResolved"]:
+        if not thread:
             continue
         comments = thread["comments"]
         items = [item for item in comments["nodes"] if item]
@@ -316,9 +438,11 @@ def _threads(github, connection):
                 _THREAD_COMMENTS, {"thread": thread["id"], "cursor": cursor}
             )
             node = result["node"]
-            if node is None or node["isResolved"]:
+            if node is None:
                 items = []
                 break
+            if node["isResolved"] != thread["isResolved"]:
+                thread = {**thread, "isResolved": node["isResolved"]}
             comments = node["comments"]
             items.extend(item for item in comments["nodes"] if item)
             cursor = _next(comments, visited)
@@ -339,6 +463,8 @@ def collect_reviews(
     now: datetime | None = None,
     adopted_at: str | None = None,
     reserve_mentions: bool = False,
+    reserved: Callable[[str, str, str, str | None], bool] | None = None,
+    trusted_review_apps: Mapping[str, str] | None = None,
 ) -> ReviewBatch:
     owner, name = validate_repository(repo).split("/")
     params = {"owner": owner, "repo": name, "pull": pull}
@@ -354,12 +480,32 @@ def collect_reviews(
     review_context = {}
     inline_items = []
     current_threads = {}
+    handled = []
     cutoff = _review_time(adopted_at)
+    trusted_apps = {login.casefold(): node for login, node in (trusted_review_apps or {}).items()}
 
-    def allowed(login):
-        if login not in reviewers:
-            reviewers[login] = authorized(login)
-        return reviewers[login]
+    def reviewer(record):
+        login = _author(record, bot_login, trusted_apps)
+        if not login or record["author"].get("__typename") == "Bot":
+            return login
+        normalized = login.casefold()
+        if normalized not in reviewers:
+            reviewers[normalized] = authorized(login)
+        return login if reviewers[normalized] else None
+
+    def is_reserved(source, identifier, body, revision):
+        if not has_mention(body, bot_login):
+            return False
+        if reserved is not None:
+            return reserved(source, identifier, body, revision)
+        return reserve_mentions
+
+    def record(item, source_id, revision, disposition="pending", reason=None):
+        return replace(
+            item, source_id=str(source_id), source_key=item.key, revision=revision,
+            owner="mention" if disposition == "reserved" else "review",
+            disposition=disposition, reason=reason,
+        )
 
     def pages(query, field):
         nonlocal head
@@ -383,33 +529,39 @@ def collect_reviews(
         for review in page["nodes"]:
             if review:
                 history.append(review)
-            if not _review_submitted(review):
-                continue
-            login = _author(review, bot_login)
-            body = review["body"].strip()
-            if (
-                not login or not body or not allowed(login)
-                or (reserve_mentions and has_mention(review["body"], bot_login))
+            if not review or not review.get("submittedAt") or (
+                review["state"] != "DISMISSED" and not _review_submitted(review)
             ):
                 continue
-            thread = f"review:{review['fullDatabaseId']}"
-            review_context[thread] = review["body"]
+            login = reviewer(review)
+            body = review["body"].strip()
+            if not login or not body:
+                continue
+            identifier = str(review["fullDatabaseId"])
+            thread = f"review:{identifier}"
             key = f"{thread}:{_digest(body, review.get('lastEditedAt'))}"
-            if key not in previous_keys:
-                test_update_head = (
-                    head
-                    if adopted_at and (review.get("commit") or {}).get("oid") == head
-                    else None
-                )
-                body_items[str(review["fullDatabaseId"])] = Feedback(
-                    key,
-                    thread,
-                    None,
-                    review["body"],
-                    login,
-                    test_update_head=test_update_head,
-                    revision_at=_review_revision(review).timestamp(),
-                )
+            revision = review.get("lastEditedAt") or review["submittedAt"]
+            review_context[thread] = review["body"]
+            if key in previous_keys:
+                continue
+            test_update_head = (
+                head if adopted_at and _review_commit(review) == head
+                and review["author"].get("__typename") != "Bot" else None
+            )
+            item = Feedback(
+                key, thread, None, review["body"], login,
+                test_update_head=test_update_head,
+                revision_at=_review_revision(review).timestamp(),
+                author_is_app=review["author"].get("__typename") == "Bot",
+                published_at=_review_time(review["submittedAt"]).timestamp(),
+            )
+            if review["state"] == "DISMISSED":
+                handled.append(record(item, identifier, revision, "withdrawn", "GitHub review dismissed"))
+            elif is_reserved("review", identifier, review["body"], revision):
+                if reserved is not None:
+                    handled.append(record(item, identifier, revision, "reserved", "accepted by mention intake"))
+            else:
+                body_items[identifier] = record(item, identifier, revision)
 
     for page in pages(_REVIEW_THREADS, "reviewThreads"):
         for thread, comments in _threads(github, page):
@@ -417,168 +569,106 @@ def collect_reviews(
             root_review = comments[0].get("pullRequestReview") or {}
             review_id = str(root_review.get("fullDatabaseId") or "")
             parent_review = f"review:{review_id}" if review_id else None
-            root_login = _author(comments[0], bot_login)
-            if root_login and _review_submitted(root_review) and allowed(root_login):
-                if cutoff:
-                    known.add(thread["id"])
-                if review_id and not thread["isOutdated"]:
-                    current_threads.setdefault(review_id, set()).add(thread["id"])
+            root_login = reviewer(comments[0])
+            if cutoff and root_login and _review_submitted(root_review):
+                known.add(thread["id"])
             for comment in comments:
-                login = _author(comment, bot_login)
-                body = comment["body"].strip()
+                login = reviewer(comment)
+                raw_body = comment["body"]
+                body = raw_body.strip()
                 if (
                     comment["state"] != "SUBMITTED"
                     or not login
                     or not body
-                    or (reserve_mentions and has_mention(comment["body"], bot_login))
-                    or not allowed(login)
                 ):
                     continue
                 comment_id = comment["fullDatabaseId"]
                 edited_at = comment.get("lastEditedAt")
+                revision = edited_at or comment.get("publishedAt")
                 key = f"comment:{comment_id}:{_digest(body, edited_at)}"
-                if key in previous_keys:
-                    continue
                 review = comment.get("pullRequestReview")
                 if review is None:
                     if thread["id"] not in known or not comment.get("replyTo"):
                         continue
-                elif not _review_submitted(review):
+                elif not _review_submitted(review) and review["state"] != "DISMISSED":
                     continue
-                if comment.get("replyTo"):
-                    published = edited_at or comment.get("publishedAt")
-                    if not published:
-                        continue
-                    due = datetime.fromisoformat(published.replace("Z", "+00:00"))
-                    due += timedelta(seconds=debounce_seconds)
-                    if due > now:
-                        retry_at = due if retry_at is None else min(retry_at, due)
-                        continue
-                when = _review_time(edited_at or comment.get("publishedAt"))
-                inline_items.append(
-                    (
-                        Feedback(
-                            key,
-                            thread["id"],
-                            root,
-                            comment["body"],
-                            login,
-                            thread["path"],
-                            thread["line"],
-                            thread["isOutdated"],
-                            thread["originalLine"],
-                            comments[0]["diffHunk"],
-                            thread.get("diffSide"),
-                            revision_at=when.timestamp() if when else None,
-                            parent_review=parent_review,
-                            review_context=review_context.get(parent_review),
-                        ),
-                        review_id,
-                        when,
-                        bool(comment.get("replyTo")),
-                    )
+                when = _review_time(revision)
+                published = _review_time(comment.get("publishedAt"))
+                item = Feedback(
+                    key, thread["id"], root, raw_body, login,
+                    thread["path"], thread["line"], thread["isOutdated"],
+                    thread["originalLine"], comments[0]["diffHunk"], thread.get("diffSide"),
+                    revision_at=when.timestamp() if when else None,
+                    parent_review=parent_review, review_context=review_context.get(parent_review),
+                    author_is_app=comment["author"].get("__typename") == "Bot",
+                    published_at=published.timestamp() if published else None,
                 )
+                owned = is_reserved("inline", str(comment_id), raw_body, revision)
+                if (
+                    review_id and int(comment_id) == root and _review_submitted(review)
+                    and not owned and not _ACKNOWLEDGMENT.fullmatch(body)
+                ):
+                    current_threads.setdefault(review_id, {})[thread["id"]] = key
+                if key in previous_keys:
+                    continue
+                if thread["isResolved"]:
+                    handled.append(record(item, comment_id, revision, "resolved", "GitHub thread resolved"))
+                elif review and review["state"] == "DISMISSED":
+                    handled.append(record(item, comment_id, revision, "withdrawn", "GitHub review dismissed"))
+                elif owned:
+                    if reserved is not None:
+                        handled.append(record(item, comment_id, revision, "reserved", "accepted by mention intake"))
+                elif comment.get("replyTo") and not when:
+                    continue
+                elif comment.get("replyTo") and (due := when + timedelta(seconds=debounce_seconds)) > now:
+                    retry_at = due if retry_at is None else min(retry_at, due)
+                else:
+                    inline_items.append(record(item, comment_id, revision))
 
     conversation = list(github.paginate(f"/repos/{repo}/issues/{pull}/comments"))
     for comment in conversation:
         author = comment.get("user") or {}
-        login = _author(
-            {"author": {"login": author.get("login"), "__typename": author.get("type")}},
-            bot_login,
-        )
+        login = reviewer({"author": {
+            "login": author.get("login"), "__typename": author.get("type"), "id": author.get("node_id"),
+        }})
         body = (comment.get("body") or "").strip()
         revision = comment.get("updated_at") or comment.get("created_at")
         when = _review_time(revision)
         if (
             not login or not body or not when or (cutoff and when <= cutoff)
-            or (reserve_mentions and has_mention(comment.get("body"), bot_login))
         ):
             continue
         thread = f"conversation:{comment['id']}"
         key = f"{thread}:{_digest(body, revision)}"
-        if key not in previous_keys and allowed(login):
-            items.append(Feedback(key, thread, None, comment["body"], login, revision_at=when.timestamp()))
-
-    inline_summaries = [
-        body_items.pop(identifier)
-        for identifier, item in tuple(body_items.items())
-        if _summarizes_threads(item.body, len(current_threads.get(identifier, ())))
-    ]
-    if cutoff is None:
-        return _review_batch(
-            head,
-            tuple(body_items.values()) + tuple(row[0] for row in inline_items) + tuple(items),
-            retry_at,
-            inline_summaries,
-        )
-
-    requests = {
-        str(review["fullDatabaseId"]): review
-        for review in history
-        if _review_submitted(review)
-        and (login := _author(review, bot_login))
-        and allowed(login)
-    }
-    current_reviews = {}
-    for review in history:
-        if (
-            review["state"] not in _REVIEW_STATES
-            or _review_commit(review) != head
-        ):
+        if key in previous_keys:
             continue
-        if login := _author(review, bot_login):
-            revision = _review_revision(review)
-            if revision and (
-                login not in current_reviews or revision > current_reviews[login]
-            ):
-                current_reviews[login] = revision
-    have_history = any(
-        identifier in body_items
-        and (when := _review_revision(review))
-        and when <= cutoff
-        for identifier, review in requests.items()
-    ) or any(
-        item.outdated and when and when <= cutoff for item, _, when, _ in inline_items
-    )
+        published = _review_time(comment.get("created_at"))
+        item = Feedback(key, thread, None, comment["body"], login, revision_at=when.timestamp(),
+                        author_is_app=author.get("type") == "Bot",
+                        published_at=published.timestamp() if published else None)
+        if is_reserved("comment", str(comment["id"]), comment["body"], revision):
+            if reserved is not None:
+                handled.append(record(item, comment["id"], revision, "reserved", "accepted by mention intake"))
+        else:
+            items.append(record(item, comment["id"], revision))
+
     replied = (
-        _prior_review_replies(conversation, history, requests, bot_login)
-        if have_history
-        else {}
+        _prior_review_replies(conversation, history, bot_login) if cutoff and body_items else {}
     )
-
-    def addressed(identifier, revision, login):
-        if not revision or revision > cutoff:
-            return False
-        if identifier in replied and replied[identifier] >= revision:
-            return True
-        original = requests.get(identifier)
-        return (
-            identifier not in current_threads
-            and original is not None
-            and _review_commit(original) not in {None, head}
-            and login in current_reviews
-            and current_reviews[login] > revision
-        )
-
-    handled = inline_summaries
+    body_pending = []
     for identifier, item in body_items.items():
-        if addressed(identifier, _review_revision(requests[identifier]), item.author):
-            handled.append(item)
-        elif (
-            identifier in current_threads
-            and len(item.body) <= 200
-            and _INLINE_CONTEXT.search(item.body)
-            and not _BODY_REQUEST.search(item.body)
-        ):
-            handled.append(item)
+        children = current_threads.get(identifier, {})
+        revision = _review_time(item.revision)
+        if _summarizes_threads(item.body, len(children)):
+            handled.append(replace(
+                item, disposition="context", reason="summary of identified inline findings",
+                related_keys=tuple(children.values()),
+            ))
+        elif cutoff and revision <= cutoff and identifier in replied and replied[identifier] >= revision:
+            handled.append(replace(item, disposition="addressed", reason="explicit historical agent reply"))
         else:
-            items.append(item)
-    for item, identifier, when, is_reply in inline_items:
-        if item.outdated and not is_reply and addressed(identifier, when, item.author):
-            handled.append(item)
-        else:
-            items.append(item)
-    return _review_batch(head, items, retry_at, handled)
+            body_pending.append(item)
+    return _review_batch(head, (*body_pending, *inline_items, *items), retry_at, handled, seen=previous_keys)
 
 
 def recover_legacy_review_reply(github, journal, *, repo, pull, item, commit, bot_login):
@@ -622,15 +712,19 @@ def reply_to_review(
     checks: Iterable[str],
     bot_login: str,
     question: str | None = None,
+    answer: str | None = None,
     expected_head: str | None = None,
     changes: Iterable[str] = (),
+    behavior: str | None = None,
+    before_write: Callable[[], None] | None = None,
 ) -> int | None:
     repo = validate_repository(repo)
-    if bool(commit) == bool(question):
+    if sum(map(bool, (commit, question, answer))) != 1:
         raise ValueError(
-            "a review reply requires a verified commit or a clarification question"
+            "a review reply requires a verified commit, an answer, or a clarification question"
         )
-    attempt = _digest(repo, pull, item.thread, item.key, commit or "clarification")
+    purpose = commit or (f"answer:{expected_head}" if answer else "clarification")
+    attempt = _digest(repo, pull, item.thread, item.key, purpose)
     key = f"reply:{attempt}"
     marker = f"<!-- github-harness-agent:{attempt} -->"
     if item.reply_to is None:
@@ -639,7 +733,7 @@ def reply_to_review(
     else:
         path = f"/repos/{repo}/pulls/{pull}/comments"
         post_path = f"{path}/{item.reply_to}/replies"
-    body = question
+    body = question or answer
     if commit:
         evidence = "\n".join(f"- {check}" for check in checks)
         if not evidence:
@@ -657,6 +751,7 @@ def reply_to_review(
         body = (
             f"Addressed this feedback in [{commit}](https://github.com/{repo}/commit/{commit})."
             f"\n\nRequest: {request}"
+            + (f"\n\n{behavior}" if behavior else "")
             + (f"\n{change_evidence}" if change_evidence else "")
             + f"\n\nChecks\n\n{evidence}"
         )
@@ -669,32 +764,26 @@ def reply_to_review(
     legacy_marker = f"<!-- github-harness-agent:{legacy} -->"
     claim_key = f"reply-legacy:{legacy}"
     claim = journal.get(claim_key)
-    recover_legacy = claim is None or claim["intent"]["item"] == item.key
+    recover_legacy = not answer and (claim is None or claim["intent"]["item"] == item.key)
 
     def lookup():
         for comment in github.paginate(path):
             login = (comment.get("user") or {}).get("login", "")
+            text = (comment.get("body") or "").rstrip()
             if (
                 login.casefold() == bot_login.casefold()
                 and comment.get("in_reply_to_id") == item.reply_to
-                and (
-                    comment["body"].rstrip().endswith(marker)
-                    or (recover_legacy and comment["body"].rstrip().endswith(legacy_marker))
-                )
+                and (text.endswith(marker) or (recover_legacy and text.endswith(legacy_marker)))
             ):
-                if comment["body"].rstrip().endswith(legacy_marker):
+                if text.endswith(legacy_marker):
                     journal.begin(claim_key, {"item": item.key})
                     journal.finish(claim_key, {"id": comment["id"]})
                 return comment
         return None
 
-    authorize()
-    current = github.rest("GET", f"/repos/{repo}/pulls/{pull}")
-    if current["state"] != "open":
-        raise ClosedPull("pull request is closed")
-    head = expected_head or commit
-    if head is not None and current["head"]["sha"] != head:
-        raise StaleHead("pull request head changed before replying")
+    entry = journal.get(key)
+    if entry is not None and "result" in entry:
+        return entry["result"]["id"]
     legacy_entry = journal.get(f"reply:{legacy}") if recover_legacy else None
     if legacy_entry is not None:
         journal.begin(claim_key, {"item": item.key})
@@ -705,23 +794,36 @@ def reply_to_review(
         key = f"reply:{legacy}"
         marker = legacy_marker
         intent = legacy_entry["intent"]
-    journal.begin(key, intent)
-    entry = journal.get(key)
-    if "result" in entry:
-        return entry["result"]["id"]
     comment = lookup()
-    if comment is None:
-        if item.reply_to is not None:
-            node = github.graphql(_REPLY_TARGET, {"thread": item.thread}).get("node")
-            if not node or node["isResolved"]:
-                journal.finish(key, {"id": None})
-                return None
-        authorize()
-        try:
-            comment = github.rest("POST", post_path, json={"body": intent["body"]})
-        except GitHubError:
-            comment = lookup()
-            if comment is None:
-                raise
+    if entry is not None:
+        intent = entry["intent"]
+    if comment is not None:
+        if journal.get(key) is None:
+            journal.begin(key, intent)
+        journal.finish(key, {"id": comment["id"]})
+        return comment["id"]
+    authorize()
+    current = github.rest("GET", f"/repos/{repo}/pulls/{pull}")
+    if current["state"] != "open":
+        raise ClosedPull("pull request is closed")
+    head = expected_head or commit
+    if head is not None and current["head"]["sha"] != head:
+        raise StaleHead("pull request head changed before replying")
+    if item.reply_to is not None:
+        node = github.graphql(_REPLY_TARGET, {"thread": item.thread}).get("node")
+        if not node or node["isResolved"]:
+            journal.begin(key, intent)
+            journal.finish(key, {"id": None})
+            return None
+    if before_write is not None:
+        before_write()
+    authorize()
+    journal.begin(key, intent)
+    try:
+        comment = github.rest("POST", post_path, json={"body": intent["body"]})
+    except GitHubError:
+        comment = lookup()
+        if comment is None:
+            raise
     journal.finish(key, {"id": comment["id"]})
     return comment["id"]

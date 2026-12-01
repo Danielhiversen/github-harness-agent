@@ -77,6 +77,61 @@ def test_accounts_for_reported_tokens_from_rejected_provider_response():
     assert exc.value.usage == {"input_tokens": 2, "output_tokens": 3}
 
 
+def test_observed_attempts_attribute_rejected_usage_and_cached_input_to_each_route():
+    def respond(request):
+        body = openai_response()
+        body["usage"]["prompt_tokens_details"] = {"cached_tokens": 1}
+        if request.url.host == "kilo-free.example.invalid":
+            body["choices"][0]["finish_reason"] = "length"
+        return httpx.Response(200, json=body)
+
+    router = routed(deployment(KILO, GROQ), respond)
+    app = create_model_gateway(router, "token")
+
+    async def dispatch(request):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client:
+            response = await client.send(request)
+            return httpx.Response(response.status_code, content=response.content)
+
+    events = []
+    with httpx.Client(transport=httpx.MockTransport(lambda req: asyncio.run(dispatch(req)))) as http:
+        client = ModelGatewayClient("https://gateway.example.invalid", "token", client=http)
+        result = client.complete(role="plain", messages=[], on_attempt_event=events.append)
+    assert result.usage == {"input_tokens": 4, "output_tokens": 6, "cached_input_tokens": 2}
+    assert [(event["phase"], event["provider"]) for event in events] == [
+        ("start", "kilo-free"), ("finish", "kilo-free"),
+        ("start", "groq-free"), ("finish", "groq-free"),
+    ]
+    assert events[0]["id"] == events[1]["id"] != events[2]["id"] == events[3]["id"]
+    assert [event["outcome"] for event in events[1::2]] == ["rejected", "accepted"]
+    assert all(event["usage"]["cached_input_tokens"] == 1 for event in events[1::2])
+    assert all(event["request_bytes"] > 0 for event in events[::2])
+
+
+def test_gateway_rejects_oversized_tool_schemas_before_dispatch():
+    router = routed(deployment(KILO), lambda _: pytest.fail("oversized request reached upstream"))
+    tool = {"type": "function", "function": {"name": "run", "description": "é" * 70000}}
+    with pytest.raises(ProviderExhausted) as failure:
+        router.complete(role="coding", messages=[], tools=[tool])
+    assert failure.value.failures == {"kilo-free": "serialized request exceeds route limit"}
+    assert failure.value.usage == {"input_tokens": 0, "output_tokens": 0}
+
+
+def test_route_capacity_reserves_answer_output_before_dispatch():
+    calls = []
+
+    def respond(request):
+        calls.append((request.url.host, json.loads(request.content)["max_tokens"]))
+        return httpx.Response(200, json=openai_response())
+
+    config = deployment(KILO, GROQ)
+    config[0]["context_window_tokens"] = 1300
+    router = routed(config, respond)
+    result = router.complete(role="answer", messages=[{"role": "user", "content": "Why?"}])
+    assert result.route == "groq-free"
+    assert calls == [("groq-free.example.invalid", 1400)]
+
+
 @pytest.mark.parametrize(
     "statuses,oversized,elapsed,expected_routes",
     [

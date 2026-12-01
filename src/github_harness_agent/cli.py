@@ -127,6 +127,7 @@ def run_worker(store, config, once=False, *, pull: tuple[str, int] | None = None
         ReviewRoundExhausted,
     )
     from .github import GitHubApp, GitHubNamedAccount
+    from .mention_task import refresh_waiting_mentions
     from .providers import CODEX_ROUTE, ModelGatewayClient, ProviderExhausted, load_manifest
 
     repositories = config["repositories"]
@@ -143,6 +144,19 @@ def run_worker(store, config, once=False, *, pull: tuple[str, int] | None = None
     limits = {}
     for repo, cfg in repositories.items():
         mention_users(cfg)
+        for flag in ("verify_before_refinement", "review_solver_fallback"):
+            if flag in cfg and type(cfg[flag]) is not bool:
+                raise ValueError(f"{repo} {flag} must be a boolean")
+        for key, minimum in (("max_review_attempts", 1), ("max_review_tokens", 1), ("allowed_ci_rounds", 0)):
+            if key in cfg and (type(cfg[key]) is not int or cfg[key] < minimum):
+                raise ValueError(f"{repo} {key} must be an integer of at least {minimum}")
+        if "review_groups" in cfg:
+            from .review_groups import configured_groups
+
+            if not isinstance(cfg["review_groups"], dict):
+                raise ValueError(f"{repo} review_groups must map pull numbers to groups")
+            for number, groups in cfg["review_groups"].items():
+                configured_groups(groups, cfg.get("pull_checks", {}).get(number, []))
         model_requests = _configured_limit(
             repo, cfg, "model_requests", defaults.model_requests, 256
         )
@@ -218,8 +232,13 @@ def run_worker(store, config, once=False, *, pull: tuple[str, int] | None = None
     while True:
         events = store.events() if pull is None else ()
         if pull is None and (events or time.monotonic() >= next_sync):
+            event_repos = {event["id"]: json.loads(event["payload"])["repository"]["full_name"] for event in events}
+            full_scan = time.monotonic() >= next_sync
+            affected = set(event_repos.values())
             failed = set()
             for repo, controller in controllers.items():
+                if not full_scan and repo not in affected:
+                    continue
                 try:
                     if account is not None:
                         count = adopt_open_pulls(
@@ -239,6 +258,9 @@ def run_worker(store, config, once=False, *, pull: tuple[str, int] | None = None
                         repo,
                         {**controller.config, "bot_login": config["bot_login"]},
                     )
+                    refresh_waiting_mentions(
+                        controller.api, store, repo, controller.config, config["bot_login"],
+                    )
                     if repo not in online:
                         logging.getLogger(__name__).info(
                             "Listening to %s for assignments to %s (optional label: %s)",
@@ -253,11 +275,11 @@ def run_worker(store, config, once=False, *, pull: tuple[str, int] | None = None
                     )
                     failed.add(repo)
                     online.discard(repo)
-            for event in events:
-                payload = json.loads(event["payload"])
-                if payload["repository"]["full_name"] not in failed:
-                    store.ack(event["id"])
-            next_sync = time.monotonic() + 60
+            for delivery, repo in event_repos.items():
+                if repo not in failed:
+                    store.ack(delivery)
+            if full_scan:
+                next_sync = time.monotonic() + 60
         job = store.claim(ttl=1800, pull=pull, repo_ttls=repo_ttls)
         if job:
             before = (job["data"]["stage"], job["data"].get("last_commit"))
@@ -281,10 +303,18 @@ def run_worker(store, config, once=False, *, pull: tuple[str, int] | None = None
                     if isinstance(err, ReviewRoundExhausted)
                     else type(err).__name__
                 )
-                count = job["data"].get("consecutive_failures", 0) + 1
-                job["data"]["consecutive_failures"] = count
+                progress = job["data"].get("finding_progress") or {}
+                tracked = (isinstance(err, ReviewRoundExhausted) and progress.get("key")
+                           and progress["key"] == job["data"].get("active_review_key"))
+                if tracked:
+                    count = progress.get("rejected_attempts", 1)
+                else:
+                    count = job["data"].get("consecutive_failures", 0) + 1
+                    job["data"]["consecutive_failures"] = count
                 delay = max(30, min(3600, 2 ** min(count, 10)))
-                state = "paused" if count >= 5 else "queued"
+                state = "paused" if not tracked and count >= 5 else "queued"
+                if tracked:
+                    progress["next_retry_at"] = store.clock() + delay
                 logging.getLogger(__name__).error(
                     "Task %s#%s failed (%s) kind=%s stage=%s generation=%s attempt=%s "
                     "consecutive_failures=%s next_state=%s retry_in_seconds=%d",

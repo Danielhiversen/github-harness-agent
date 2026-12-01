@@ -1,6 +1,7 @@
 """Recognize requests addressed to the configured account in signed GitHub events."""
 
 import re
+from datetime import datetime
 
 
 # Each event owns a different text object. A mention on the parent issue or PR
@@ -92,12 +93,45 @@ def codex_request(body, bot_login) -> str | None:
     return body[prefix.end():].strip() if prefix else None
 
 
+def publication_request(body, bot_login):
+    """Compare literal requests, ignoring only the leading addressing syntax."""
+    text = body.strip()
+    command = codex_request(text, bot_login)
+    if command is not None:
+        return command
+    if handle := _handle_pattern(bot_login):
+        text = re.sub(rf"^{handle}(?![\w/-])\s*[:,]?\s*", "", text)
+    return text.strip()
+
+
+def same_issue_request(records, title, body, clarifications, bot_login):
+    request = publication_request(body, bot_login)
+    return bool(request) and any(
+        kind in {"issue", "mention"} and row.get("last_commit") and row.get("title") == title
+        and row.get("issue_clarifications", []) == clarifications
+        and publication_request((row.get("mention") or {}).get("body", row.get("body", "")), bot_login) == request
+        for kind, row in records
+    )
+
+
 def _object(value):
     return value if isinstance(value, dict) else {}
 
 
 def _positive_id(value):
     return type(value) is int and 0 < value <= 2**63 - 1
+
+
+def mention_revision_matches(saved, current):
+    if saved["body"] != current["body"]:
+        return False
+    previous, latest = saved.get("revision_at"), current.get("revision_at")
+    if not previous or not latest or previous == latest:
+        return True
+    try:
+        return datetime.fromisoformat(previous) == datetime.fromisoformat(latest)
+    except (TypeError, ValueError):
+        return False
 
 
 def extract_mention(event, payload, bot_login, allowed_users):
@@ -154,6 +188,11 @@ def extract_mention(event, payload, bot_login, allowed_users):
         "source": source,
         "id": item["id"],
     }
+    revision = item.get("updated_at")
+    if not revision and source in {"comment", "inline"}:
+        revision = item.get("created_at")
+    if isinstance(revision, str):
+        mention["revision_at"] = revision
     if source == "inline":
         for field in ("path", "diff_hunk"):
             if isinstance(item.get(field), str):

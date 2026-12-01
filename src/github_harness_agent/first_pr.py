@@ -1,6 +1,7 @@
 """Select bug regression proof and describe only evidence actually collected."""
 
 import re
+from urllib.parse import quote
 
 
 FIRST_PR_REGRESSION_INSTRUCTIONS = (
@@ -64,7 +65,47 @@ def reproducible_bug(title: str, body: str) -> bool:
     return bool(symptom and (bug or reproduction))
 
 
-def pull_summary(title: str, patch: bytes, checks) -> str:
+def verified_line_summary(patch: bytes, repo: str, sha: str) -> str:
+    """Describe observed additions and replacements without inferring their effects."""
+    name = None
+    number = 0
+    old = None
+    changes = []
+    for raw in patch.splitlines():
+        line = raw.decode("utf-8", "replace")
+        if line.startswith("diff --git "):
+            name, number, old = None, 0, None
+        elif not number and line.startswith("+++ b/"):
+            name = line[6:]
+        elif match := re.match(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", line):
+            number, old = int(match[1]), None
+        elif name and number:
+            if line.startswith("-"):
+                old = line[1:].strip()
+            elif line.startswith("+"):
+                new = line[1:].strip()
+                if new and not any(found[0] == name for found in changes):
+                    changes.append((name, number, old, new))
+                number += 1
+            elif line.startswith(" "):
+                number += 1
+                old = None
+        if len(changes) >= 3:
+            break
+
+    def literal(text):
+        return "`" + text[:110].replace("`", "′") + "`"
+
+    parts = []
+    for name, number, old, new in changes:
+        label = f"{name.replace('[', '').replace(']', '')}, line {number}"
+        link = f"[{label}](https://github.com/{repo}/blob/{sha}/{quote(name, safe='/')}#L{number})"
+        change = f"Removed {literal(old)} and added {literal(new)}" if old else f"Added {literal(new)}"
+        parts.append(f"- {change} in {link}.")
+    return "\n".join(parts)
+
+
+def pull_summary(title: str, patch: bytes, checks, *, verified_lines="", explanation="") -> str:
     """Keep legacy prepared jobs useful without inventing red/green evidence."""
     checks = [c for c in checks if isinstance(c, dict)]
     paths = []
@@ -92,4 +133,13 @@ def pull_summary(title: str, patch: bytes, checks) -> str:
                 proof.get("output", "")[:600],
             ]
         )
-    return "\n".join(lines)
+    return append_verified_sections("\n".join(lines), verified_lines, explanation)
+
+
+def append_verified_sections(summary, verified_lines, explanation):
+    parts = [summary]
+    if verified_lines:
+        parts.extend(("### Verified changes", verified_lines))
+    if explanation:
+        parts.extend(("### Explanation", explanation))
+    return "\n\n".join(parts)

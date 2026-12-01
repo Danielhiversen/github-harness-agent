@@ -95,7 +95,8 @@ def authorized_test_update(feedback: Iterable[Mapping]) -> str | None:
     directives = {
         selector
         for item in feedback
-        if item["key"].startswith("review:") and item["reply_to"] is None
+        if (item.get("clarifies") or item["key"]).startswith("review:")
+        and (item["reply_to"] is None or item.get("clarifies")) and not item.get("author_is_app")
         for line in _review_prose(item["body"])
         if (selector := _test_directive(line))
     }
@@ -168,8 +169,10 @@ def authorized_regression_request(feedback: Iterable[Mapping]) -> tuple[str | No
     directive = "Verify regression against:"
     for item in feedback:
         if not (
-            item.get("key", "").startswith("comment:")
+            (item.get("clarifies") or item.get("key", "")).startswith("comment:")
             and item.get("author") and item.get("path") and item.get("thread") and item.get("reply_to")
+            and not item.get("author_is_app")
+            and (not item.get("clarifies") or item.get("authority_path") == item["path"])
         ):
             continue
         mixed = requests_regression_production(item["body"])

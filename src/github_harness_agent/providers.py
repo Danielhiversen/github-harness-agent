@@ -22,6 +22,7 @@ from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
+from uuid import uuid4
 
 import httpx
 import yaml
@@ -42,6 +43,17 @@ from .task_context import (
 
 logger = logging.getLogger(__name__)
 DEFAULT_REQUEST_TIMEOUT = 60
+DEFAULT_REQUEST_BYTES = 65536
+ROLE_OUTPUT_TOKENS = {
+    "answer": 1400,
+    "planning": 4096,
+    "proposal": 3000,
+    "composition": 3000,
+    "coding": 8192,
+    "probe": 8192,
+}
+_ZERO_USAGE = {"input_tokens": 0, "output_tokens": 0}
+_NON_GENERATING_STATUSES = frozenset({400, 401, 403, 404, 410, 413, 422, 429})
 FALLBACK_RESERVE_SECONDS = 20
 MAX_REQUEST_TIMEOUT = 900
 _FOCUSED_RETRY_INPUT_BYTES = 12 * 1024
@@ -218,6 +230,15 @@ class _Route(_ModelIdentity):
     quota_key: tuple
     local_model_digest: str | None = None
     local_input_bytes: int | None = None
+    request_bytes: int = DEFAULT_REQUEST_BYTES
+    context_window_tokens: int | None = None
+
+    def input_budget(self, output_tokens):
+        if self.context_window_tokens is None:
+            return self.request_bytes
+        # Without a provider tokenizer, the serialized envelope gives a conservative
+        # estimate of input tokens. The output allowance belongs to the same window.
+        return min(self.request_bytes, self.context_window_tokens - output_tokens)
 
 
 def _call(identifier: str, name: str, arguments: Any) -> dict:
@@ -395,6 +416,7 @@ def _response_tokens(route, body):
     if route.protocol == "gemini":
         usage = body.get("usageMetadata") or {}
         inputs = usage.get("promptTokenCount")
+        cached = usage.get("cachedContentTokenCount")
         outputs = None
         if "candidatesTokenCount" in usage or "thoughtsTokenCount" in usage:
             parts = (
@@ -407,6 +429,10 @@ def _response_tokens(route, body):
     else:
         usage = body.get("usage") or {}
         inputs, outputs = usage.get("prompt_tokens"), usage.get("completion_tokens")
+        details = usage.get("prompt_tokens_details")
+        cached = details.get("cached_tokens") if isinstance(details, dict) else None
+        if cached is None:
+            cached = usage.get("prompt_cache_hit_tokens")
     counts = {
         key: value
         for key, value in (("input_tokens", inputs), ("output_tokens", outputs))
@@ -414,7 +440,31 @@ def _response_tokens(route, body):
     }
     if any(type(value) is not int or value < 0 for value in counts.values()):
         raise ValueError("Invalid token usage")
+    if type(cached) is int and 0 <= cached <= (inputs if inputs is not None else -1):
+        counts["cached_input_tokens"] = cached
     return counts
+
+
+def _rejected_usage(route, response):
+    try:
+        counts = _response_tokens(route, response.json())
+    except (AttributeError, TypeError, ValueError):
+        counts = {}
+    if not counts and response.status_code in _NON_GENERATING_STATUSES:
+        return _ZERO_USAGE.copy()
+    return counts
+
+
+def attempt_start(route, request_bytes, max_output_tokens):
+    return {
+        "id": uuid4().hex, "phase": "start", "provider": route.alias,
+        "model": route.model, "request_bytes": request_bytes,
+        "max_output_tokens": max_output_tokens,
+    }
+
+
+def attempt_finish(attempt, outcome, usage):
+    return {**attempt, "phase": "finish", "outcome": outcome, "usage": usage}
 
 
 def _decode(
@@ -687,6 +737,14 @@ class ProviderRouter:
                 raise ValueError(
                     f"local_input_bytes requires a digest-pinned loopback route and an integer between 8192 and {MESSAGE_BYTES}"
                 )
+            request_bytes = item.get("request_bytes", DEFAULT_REQUEST_BYTES)
+            if type(request_bytes) is not int or not 8192 <= request_bytes <= 524288:
+                raise ValueError("request_bytes must be an integer between 8192 and 524288")
+            context_window_tokens = item.get("context_window_tokens")
+            if context_window_tokens is not None and (
+                type(context_window_tokens) is not int or context_window_tokens <= 0
+            ):
+                raise ValueError("context_window_tokens must be a positive integer")
             url = item.get("url", "")
             endpoint = httpx.URL(url)
             if url and (endpoint.scheme not in {"http", "https"} or not endpoint.host):
@@ -733,6 +791,8 @@ class ProviderRouter:
                 (endpoint.scheme, endpoint.host, endpoint.port, fingerprint),
                 local[1] if local is not None else None,
                 local_input_bytes,
+                request_bytes,
+                context_window_tokens,
             )
         choices = [
             (r["provider"], r["model"])
@@ -828,7 +888,9 @@ class ProviderRouter:
                         group.append(route)
 
         if degraded and preferred is None and not any(groups.values()) and not deferred:
-            raise ProviderExhausted(None, {"gateway": "all eligible models excluded"})
+            raise ProviderExhausted(
+                None, {"gateway": "all eligible models excluded"}, usage=_ZERO_USAGE.copy()
+            )
         accounts = list(groups)
         if preferred is not None:
             accounts.remove(preferred.quota_key)
@@ -872,6 +934,14 @@ class ProviderRouter:
         deadline = time.monotonic() + _completion_timeout(timeout)
         usage = {}
         unmetered = 0
+
+        def record(attempt, outcome, counts):
+            nonlocal unmetered
+            if _ZERO_USAGE.keys() - counts.keys():
+                unmetered += 1
+            for name, value in counts.items():
+                usage[name] = usage.get(name, 0) + value
+            return attempt_finish(attempt, outcome, counts)
         rank = {(route.alias, route.model): index for index, route in enumerate(routes)}
         routes, failures, deferred = self._ordered_routes(
             routes,
@@ -955,6 +1025,8 @@ class ProviderRouter:
                 continue
 
             retry_times.pop(key, None)
+            attempt = accepted = None
+            outcome, counts, closing = "rejected", {}, False
             try:
                 attempt_limit = route.attempt_timeout
                 last_prompt = str(messages[-1].get("content") or "") if messages else ""
@@ -978,7 +1050,8 @@ class ProviderRouter:
                 reserve = min(FALLBACK_RESERVE_SECONDS, remaining / (1 + other_accounts))
                 attempt_deadline = now + min(attempt_limit, remaining - reserve * other_accounts)
                 max_tokens = min(
-                    route.max_tokens, max_output_tokens or route.max_tokens
+                    route.max_tokens,
+                    max_output_tokens or ROLE_OUTPUT_TOKENS.get(role, route.max_tokens),
                 )
                 if route.protocol == "gemini":
                     url = f"{route.url}/models/{quote(route.model, safe='')}:generateContent"
@@ -1033,27 +1106,41 @@ class ProviderRouter:
                 ):
                     failures[route.alias] = "localized definition exceeds focused input limit"
                     continue
-                payload = builder(route, route_messages, tools, max_tokens)
-                if role == "planning" and "chat_template_kwargs" in payload:
-                    payload["chat_template_kwargs"].update(enable_thinking=True, medium_effort=True)
-                if groq_edit and route.model in {
-                    "openai/gpt-oss-120b",
-                    "openai/gpt-oss-20b",
-                }:
-                    payload["reasoning_effort"] = "low"
+                def make_payload(prompt):
+                    payload = builder(route, prompt, tools, max_tokens)
+                    if role == "planning" and "chat_template_kwargs" in payload:
+                        payload["chat_template_kwargs"].update(enable_thinking=True, medium_effort=True)
+                    if groq_edit and route.model in {"openai/gpt-oss-120b", "openai/gpt-oss-20b"}:
+                        payload["reasoning_effort"] = "low"
+                    return payload
+
+                payload = make_payload(route_messages)
                 if (
                     route.local_input_bytes is not None
                     and wire_size(payload["messages"]) > route.local_input_bytes
                 ):
                     failures[route.alias] = "local input limit exceeded"
                     continue
+                request_bytes = wire_size(payload)
+                input_budget = route.input_budget(max_tokens)
+                if request_bytes > input_budget and not plain_method and not is_localized_review(messages):
+                    room = input_budget - (request_bytes - wire_size(route_messages))
+                    if room >= 2048:
+                        route_messages = compact_messages(
+                            route_messages, max_bytes=room, role=role, review_windows=True,
+                        )
+                        payload = make_payload(route_messages)
+                        request_bytes = wire_size(payload)
+                if request_bytes > input_budget:
+                    failures[route.alias] = "serialized request exceeds route limit"
+                    continue
                 logger.info(
                     "Provider attempt provider=%s configured_model=%s",
                     route.alias,
                     route.model,
                 )
-                yield {"provider": route.alias, "model": route.model}
-                unmetered += 1
+                attempt = attempt_start(route, request_bytes, max_tokens)
+                yield attempt
                 failed_accounts.add(route.quota_key)
                 if route.local_model_digest is not None:
                     response = asyncio.run(
@@ -1064,7 +1151,7 @@ class ProviderRouter:
                         )
                     )
                     if response is None:
-                        unmetered -= 1
+                        outcome, counts = "undispatched", _ZERO_USAGE.copy()
                         failures[route.alias] = "model unavailable"
                         continue
                 else:
@@ -1097,26 +1184,23 @@ class ProviderRouter:
                                 and route.model
                                 in {"openai/gpt-oss-120b", "openai/gpt-oss-20b"}
                             )
-                            retry_payload = builder(
-                                route,
-                                compact,
-                                tools,
-                                min(
-                                    max_tokens,
-                                    2600
-                                    if groq_reasoning
-                                    else _FOCUSED_RETRY_OUTPUT_TOKENS,
-                                ),
+                            retry_tokens = min(
+                                max_tokens, 2600 if groq_reasoning else _FOCUSED_RETRY_OUTPUT_TOKENS
                             )
+                            retry_payload = builder(route, compact, tools, retry_tokens)
                             if groq_reasoning:
                                 # Groq counts hidden reasoning against the completion cap.
                                 retry_payload["reasoning_effort"] = "low"
-                            logger.info(
-                                "Provider retrying compact review provider=%s configured_model=%s",
-                                route.alias,
-                                route.model,
-                            )
-                            response = post(retry_payload)
+                            retry_bytes = wire_size(retry_payload)
+                            if retry_bytes <= route.input_budget(retry_tokens):
+                                logger.info(
+                                    "Provider retrying compact review provider=%s configured_model=%s",
+                                    route.alias, route.model,
+                                )
+                                yield record(attempt, "rejected", _rejected_usage(route, response))
+                                attempt = attempt_start(route, retry_bytes, retry_tokens)
+                                yield attempt
+                                response = post(retry_payload)
                 retry_after = response.headers.get("Retry-After")
                 if (
                     response.status_code == 429
@@ -1129,8 +1213,7 @@ class ProviderRouter:
                         route.model,
                         response.status_code,
                     )
-                    if response.status_code == 429:
-                        unmetered -= 1
+                    outcome, counts = "rate_limited", _rejected_usage(route, response)
                     cooldown = _retry_time(retry_after)
                     with self._lock:
                         self._quota_cooldown[route.quota_key] = cooldown
@@ -1140,10 +1223,6 @@ class ProviderRouter:
                 response.raise_for_status()
                 body = response.json()
                 counts = _response_tokens(route, body)
-                for name, value in counts.items():
-                    usage[name] = usage.get(name, 0) + value
-                if len(counts) == 2:
-                    unmetered -= 1
                 result = _decode(route, role, body, tools)
                 if (
                     needs_initial_tool
@@ -1157,14 +1236,10 @@ class ProviderRouter:
                     route.alias,
                     route.model,
                 )
-                if unmetered:
-                    usage["unmetered_attempts"] = unmetered
-                yield replace(result, usage=usage)
-                return
+                accepted, outcome = result, "accepted"
             except httpx.HTTPStatusError as exc:
                 status = exc.response.status_code
-                if status in {400, 401, 403, 404, 410, 413, 422}:
-                    unmetered -= 1
+                counts = _rejected_usage(route, exc.response)
                 logger.info(
                     "Provider rejected provider=%s configured_model=%s status=%d",
                     route.alias,
@@ -1183,6 +1258,7 @@ class ProviderRouter:
                 elif status is not None and status >= 500:
                     retry_times[key] = self._defer_model(key)
             except (httpx.TimeoutException, TimeoutError) as exc:
+                outcome = "timeout"
                 logger.info(
                     "Provider timed out provider=%s configured_model=%s",
                     route.alias,
@@ -1197,18 +1273,29 @@ class ProviderRouter:
                     )
                 retry_times[key] = self._defer_model(key, delay)
             except httpx.RequestError:
+                outcome = "transport_error"
                 failures[route.alias] = "upstream connection failed"
                 retry_times[key] = self._defer_model(key)
             except (AttributeError, IndexError, KeyError, TypeError, ValueError):
                 failures[route.alias] = "malformed request or upstream response"
+            except GeneratorExit:
+                closing = True
+                raise
             finally:
                 with self._lock:
                     self._in_flight.remove(route.quota_key)
+                if attempt is not None and not closing:
+                    yield record(attempt, outcome, counts)
+            if accepted is not None:
+                if unmetered:
+                    usage["unmetered_attempts"] = unmetered
+                yield replace(accepted, usage=usage)
+                return
 
         if unmetered:
             usage["unmetered_attempts"] = unmetered
         elif not usage:
-            usage = {"input_tokens": 0, "output_tokens": 0}
+            usage = _ZERO_USAGE.copy()
         raise ProviderExhausted(min(retry_times.values(), default=None), failures, usage=usage)
 
     def _defer_model(
@@ -1231,6 +1318,7 @@ class _Request(BaseModel):
     provider_offset: int = Field(default=0, ge=0, strict=True)
     after_provider: str | None = Field(default=None, max_length=128)
     max_output_tokens: int | None = Field(default=None, gt=0, strict=True)
+    observe_attempts: bool = False
 
 
 def create_model_gateway(router: ProviderRouter, token: str) -> FastAPI:
@@ -1246,20 +1334,25 @@ def create_model_gateway(router: ProviderRouter, token: str) -> FastAPI:
 
     def completion_response(call, payload):
         try:
-            return asdict(call(**payload.model_dump()))
+            return asdict(call(**payload.model_dump(exclude={"observe_attempts"})))
         except ProviderExhausted as exc:
             raise HTTPException(
                 503, {"retry_at": exc.retry_at, "failures": exc.failures, "usage": exc.usage}
             ) from None
 
-    def observed_response(events):
+    def observed_response(events, include_attempt_details=False):
         def stream():
             try:
                 for event in events:
                     if isinstance(event, Completion):
                         yield json.dumps({"completion": asdict(event)}) + "\n"
-                    else:
-                        yield json.dumps({"attempt": event}) + "\n"
+                    elif event["phase"] == "start":
+                        details = event if include_attempt_details else {
+                            key: event[key] for key in ("provider", "model")
+                        }
+                        yield json.dumps({"attempt": details}) + "\n"
+                    elif include_attempt_details:
+                        yield json.dumps({"attempt_result": event}) + "\n"
             except ProviderExhausted as error:
                 yield (
                     json.dumps(
@@ -1295,7 +1388,7 @@ def create_model_gateway(router: ProviderRouter, token: str) -> FastAPI:
             after_provider=payload.after_provider,
             max_output_tokens=payload.max_output_tokens,
         )
-        return observed_response(events)
+        return observed_response(events, payload.observe_attempts)
 
     @app.post("/codex/complete")
     def codex_completion(payload: _Request) -> dict:
@@ -1305,14 +1398,33 @@ def create_model_gateway(router: ProviderRouter, token: str) -> FastAPI:
 
     @app.post("/codex/complete/observed")
     def codex_observed(payload: _Request):
-        from .codex_cli import complete_codex
+        from .codex_cli import codex_prompt, complete_codex
 
         def events():
-            if (CODEX_ROUTE, CODEX_MODEL) not in payload.exclude:
-                yield {"provider": CODEX_ROUTE, "model": CODEX_MODEL}
-            yield complete_codex(**payload.model_dump())
+            request = payload.model_dump(exclude={"observe_attempts"})
+            if (CODEX_ROUTE, CODEX_MODEL) in payload.exclude:
+                yield complete_codex(**request)
+                return
+            _, size, output = codex_prompt(
+                payload.role, payload.messages, payload.tools, payload.max_output_tokens
+            )
+            attempt = attempt_start(_ModelIdentity(CODEX_ROUTE, CODEX_MODEL, "openai"), size, output)
+            yield attempt
+            try:
+                result = complete_codex(**request)
+            except ProviderExhausted as error:
+                if error.failures.get(CODEX_ROUTE) == "upstream timeout":
+                    outcome = "timeout"
+                elif error.failures.get(CODEX_ROUTE) == "Codex CLI unavailable":
+                    outcome = "undispatched"
+                else:
+                    outcome = "rejected"
+                yield attempt_finish(attempt, outcome, error.usage or {})
+                raise
+            yield attempt_finish(attempt, "accepted", result.usage)
+            yield result
 
-        return observed_response(events())
+        return observed_response(events(), payload.observe_attempts)
 
     return app
 
@@ -1344,6 +1456,7 @@ class ModelGatewayClient:
         after_provider: str | None = None,
         max_output_tokens: int | None = None,
         on_attempt=None,
+        on_attempt_event=None,
         use_codex: bool = False,
     ) -> Completion:
         _validate_offset(provider_offset)
@@ -1355,6 +1468,8 @@ class ModelGatewayClient:
         gateway_timeout = limit - headroom if timeout is not None else None
         receive_timeout = limit if timeout is not None else limit + headroom
         url = self.codex_url if use_codex else self.url
+        partial_usage = {}
+        seen_results = set()
         try:
             request = {
                 "headers": self.headers,
@@ -1371,6 +1486,7 @@ class ModelGatewayClient:
                     "timeout": gateway_timeout,
                     "exclude": list(exclude),
                     "provider_offset": provider_offset,
+                    **({"observe_attempts": True} if on_attempt_event is not None else {}),
                     **({"after_provider": after_provider} if after_provider else {}),
                     **(
                         {"max_output_tokens": max_output_tokens}
@@ -1379,7 +1495,7 @@ class ModelGatewayClient:
                     ),
                 },
             }
-            if on_attempt is None:
+            if on_attempt is None and on_attempt_event is None:
                 response = self.client.post(url, **request)
                 if response.status_code == 503:
                     details = response.json()["detail"]
@@ -1411,9 +1527,19 @@ class ModelGatewayClient:
                     for line in response.iter_lines():
                         event = json.loads(line)
                         if "attempt" in event:
-                            on_attempt(
-                                event["attempt"]["provider"], event["attempt"]["model"]
-                            )
+                            attempt = event["attempt"]
+                            if on_attempt is not None:
+                                on_attempt(attempt["provider"], attempt["model"])
+                            if on_attempt_event is not None and "id" in attempt:
+                                on_attempt_event(attempt)
+                        elif "attempt_result" in event:
+                            attempt = event["attempt_result"]
+                            if attempt["id"] not in seen_results:
+                                seen_results.add(attempt["id"])
+                                for name, count in attempt["usage"].items():
+                                    partial_usage[name] = partial_usage.get(name, 0) + count
+                            if on_attempt_event is not None:
+                                on_attempt_event(attempt)
                         elif "exhausted" in event:
                             raise ProviderExhausted(**event["exhausted"], usage=event.get("usage"))
                         else:
@@ -1424,8 +1550,9 @@ class ModelGatewayClient:
             result["tool_calls"] = tuple(result["tool_calls"])
             return Completion(**result)
         except (ValueError, TypeError, KeyError, httpx.HTTPError):
+            partial_usage["unmetered_attempts"] = 1
             raise ProviderExhausted(
-                None, {"gateway": "authenticated gateway request failed"}
+                None, {"gateway": "authenticated gateway request failed"}, usage=partial_usage
             ) from None
 
 

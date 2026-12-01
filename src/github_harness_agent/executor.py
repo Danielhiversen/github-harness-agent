@@ -7,7 +7,7 @@ import re
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 from math import isfinite
@@ -17,6 +17,7 @@ from typing import Any, Protocol
 from uuid import uuid4
 
 from .activity import observed_call
+from .answers import AlreadySatisfied, ExactLineRequest, prove_exact_line
 from .check_artifacts import STAT_FILES_COMMAND, check_label
 from .check_diagnostics import check_failure_summary, required_review_checks
 from .checkpoint import DraftCheckpoint, SolverRecovery
@@ -57,6 +58,7 @@ from .worker import (
 )
 
 __all__ = [
+    "AlreadySatisfied",
     "Cancelled",
     "AttemptRejected",
     "CheckEvidence",
@@ -120,6 +122,10 @@ class Gateway(Protocol):
 
 class NeedsClarification(ExecutionError):
     pass
+
+
+class GroupProofMissing(ExecutionError):
+    """Independent verification could not attribute the shared patch to every member."""
 
 
 class AttemptRejected(ExecutionError):
@@ -245,6 +251,22 @@ class TaskSnapshot:
     observe_rollout: Callable | None = field(default=None, repr=False, compare=False)
     regression_runner: tuple[str, ...] = ()
     use_codex: bool = False
+    answer_only: bool = False
+    answer_request_limit: int | None = None
+    answer_token_allowance: int | None = None
+    verify_before_refinement: bool = False
+    review_solver_fallback: bool = False
+    group_selectors: tuple[tuple[str, str], ...] = ()
+    required_existing_line: ExactLineRequest | None = None
+
+    def existing_line_proof_request(self):
+        if not self.required_existing_line or (
+            any(draft.patch for draft in self.checkpoints.values())
+            or self.group_selectors or self.require_new_tests or self.test_update
+            or self.regression_base or self.first_pr_regression or self.pull_checks
+        ):
+            return None
+        return self.required_existing_line
 
 
 @dataclass(frozen=True)
@@ -309,11 +331,18 @@ class RouteEvidence:
 
 
 @dataclass(frozen=True)
+class VerificationEvidence:
+    outcome: str
+    seconds: float
+
+
+@dataclass(frozen=True)
 class CandidateEvidence:
     label: str
     patch_digest: str | None
     trajectory: str
     error: str = ""
+    verification: VerificationEvidence | None = None
 
 
 @dataclass(frozen=True)
@@ -337,6 +366,7 @@ class ExecutionResult:
     patch_digest: str
     refinement: RefinementEvidence | None = None
     regression_counterexample: bytes | None = field(default=None, repr=False)
+    group_proofs: dict[str, str] = field(default_factory=dict)
 
 
 class _Budget:
@@ -345,17 +375,25 @@ class _Budget:
         limits: Limits,
         cancelled: Callable[[], bool],
         task: TaskSnapshot,
+        *,
+        answer_reads: bool = False,
+        charge_verification: bool = False,
     ):
         self.limits = limits
         self.cancelled = cancelled
         self.deadline = time.monotonic() + limits.wall_time
         self.routes: list[RouteEvidence] = []
+        self.usage = Counter()
+        self._read_requests = set()
+        self._answer_reads = answer_reads
         self.task = task
         self.regression_counterexample: bytes | None = None
         self.regression_counterexample_archive: bytes | None = None
         self._calls = Counter()
         self._lock = Lock()
         self._message_limit = MESSAGE_BYTES
+        self.charge_verification = charge_verification
+        self._verification_reserve = (0.0, 0)
 
     def remaining(self):
         if self.cancelled():
@@ -363,11 +401,16 @@ class _Budget:
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise LimitExceeded("Task wall time exceeded")
+        remaining -= self._verification_reserve[0]
+        if remaining <= 0:
+            raise LimitExceeded("Harness refinement reached the final verification time reserve")
         return remaining
 
     def claim(self, kind: str, limit: int):
         with self._lock:
             self.remaining()
+            if kind == "command":
+                limit -= self._verification_reserve[1]
             if self._calls[kind] >= limit:
                 raise _RequestBudgetExceeded(f"Task {kind} budget exceeded")
             self._calls[kind] += 1
@@ -379,15 +422,54 @@ class _Budget:
 
     def commands_remaining(self):
         with self._lock:
-            return self.limits.commands - self._calls["command"]
+            return self.limits.commands - self._calls["command"] - self._verification_reserve[1]
+
+    @contextmanager
+    def reserve_verification(self, *, seconds, commands):
+        if self.remaining() <= seconds or self.commands_remaining() <= commands:
+            raise _RequestBudgetExceeded("Insufficient budget for refinement and final verification")
+        try:
+            self._verification_reserve = (seconds, commands)
+            yield
+        finally:
+            self._verification_reserve = (0.0, 0)
 
     def route_usage(self):
         with self._lock:
-            routes = tuple(self.routes)
-        usage = Counter()
-        for route in routes:
-            usage.update(route.usage)
-        return routes, dict(usage)
+            return tuple(self.routes), dict(self.usage)
+
+    def _record_usage(self, usage):
+        measured = dict(usage or {})
+        if {"input_tokens", "output_tokens"} - measured.keys():
+            measured.setdefault("unmetered_attempts", 1)
+        with self._lock:
+            self.usage.update(measured)
+
+    def _read_metrics(self, result, role):
+        requests = []
+        for call in result.tool_calls:
+            tool = call.get("function", {})
+            if tool.get("name") == "read_task_context":
+                try:
+                    args = json.loads(tool["arguments"])
+                    if isinstance(args.get("section"), str) and type(args.get("page")) is int:
+                        requests.append(("context", args["section"], args["page"]))
+                except (AttributeError, KeyError, TypeError, ValueError):
+                    continue
+        if self._answer_reads or role == "answer":
+            try:
+                request = json.loads(result.content or "")
+            except (TypeError, ValueError):
+                request = None
+            if isinstance(request, dict) and set(request) & {"read", "find", "section"}:
+                requests.append(("answer", json.dumps(request, sort_keys=True)))
+        if not requests:
+            return None
+        with self._lock:
+            before = len(self._read_requests)
+            self._read_requests.update(requests)
+            repeats = len(requests) - (len(self._read_requests) - before)
+        return {"read_requests": len(requests), "repeat_reads": repeats}
 
     def complete(
         self,
@@ -427,17 +509,24 @@ class _Budget:
             remaining = self.remaining()
             if self.task.observe_rollout:
                 self.task.observe_rollout(model_turns=1)
-            return observed_call(
-                self.task,
-                gateway,
-                role=role,
-                messages=payload,
-                tools=tools,
-                timeout=remaining
-                if timeout_cap is None
-                else min(remaining, timeout_cap),
-                **request_options,
-            )
+            try:
+                result = observed_call(
+                    self.task,
+                    gateway,
+                    read_metrics=self._read_metrics,
+                    role=role,
+                    messages=payload,
+                    tools=tools,
+                    timeout=remaining
+                    if timeout_cap is None
+                    else min(remaining, timeout_cap),
+                    **request_options,
+                )
+            except ProviderExhausted as error:
+                self._record_usage(error.usage)
+                raise
+            self._record_usage(result.usage)
+            return result
 
         with self._lock:
             message_limit = self._message_limit
@@ -579,13 +668,29 @@ class PlainExecutor:
         self.gateway = gateway
         self.limits = limits
 
+    def answer(self, task, checkout, cancelled=lambda: False):
+        from .answers import answer_from_checkout
+
+        budget = _Budget(self.limits, cancelled, task, answer_reads=True)
+        return answer_from_checkout(task, checkout, self.gateway, budget)
+
+    def _prove_already_satisfied(self, task, checkout, budget):
+        request = task.existing_line_proof_request()
+        if request is None:
+            return None
+        budget.remaining()
+        self._validate_task(task)
+        return prove_exact_line(checkout, task.base_sha, request, budget.remaining, budget.cancelled)
+
     def execute(
         self,
         task: TaskSnapshot,
         checkout: Path,
         cancelled: Callable[[], bool] = lambda: False,
-    ) -> ExecutionResult:
+    ) -> ExecutionResult | AlreadySatisfied:
         budget = _Budget(self.limits, cancelled, task)
+        if proof := self._prove_already_satisfied(task, checkout, budget):
+            return proof
         archive = self._archive(task, checkout, budget)
         task = self._pin_regression(task, checkout, budget)
         patch, _, actor = self._rollout(
@@ -624,14 +729,18 @@ class PlainExecutor:
             )
         return self._verify(task, archive, budget, patch)
 
-    def _archive(self, task, checkout, budget):
-        budget.remaining()
+    @staticmethod
+    def _validate_task(task):
         if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", task.base_sha):
             raise ExecutionError("A full immutable checkout SHA is required")
         if not task.checks or any(not command for command in task.checks):
             raise ExecutionError("At least one trusted required check is required")
         if len(task.repository_guidance) > 3000:
             raise ExecutionError("Repository guidance exceeds the configured size")
+
+    def _archive(self, task, checkout, budget):
+        budget.remaining()
+        self._validate_task(task)
         return self._checkout_archive(
             checkout, budget, task.base_sha, "Pinned checkout",
             no_replace=bool(task.regression_base),
@@ -1215,7 +1324,7 @@ class PlainExecutor:
                 max(0, (limit or REVIEW_ROLLOUT_TURNS) - 1),
             )
             if localized_inspection:
-                messages[0]["content"] += (
+                messages[1]["content"] += (
                     f"\n\nThis is a localized review. You have at most {inspection_limit} inspection "
                     "turns before a focused edit is required. Start with the cited source and "
                     "read only the code needed for the requested change."
@@ -1307,28 +1416,30 @@ class PlainExecutor:
                     focused_edit_attempts += 1
                     request_tools = (EDIT_TOOL,)
                     request_messages = [
+                        messages[0],
                         {
-                            **messages[0],
-                            "content": messages[0]["content"]
+                            **messages[1],
+                            "content": messages[1]["content"]
                             + "\n\nThe inspection budget for this localized review is complete. "
                             "Use exactly one edit_file call to make a focused change from the source "
                             "you have inspected. If an actual blocker prevents a safe edit, return "
                             'only {"clarification":"one specific question about the blocker"}.',
                         },
-                        *messages[1:],
+                        *messages[2:],
                     ]
                 elif focused_test_turn:
                     request_tools = (EDIT_TOOL,)
                     request_messages = [
+                        messages[0],
                         {
-                            **messages[0],
-                            "content": messages[0]["content"]
+                            **messages[1],
+                            "content": messages[1]["content"]
                             + "\n\nThis turn is for the review's missing regression tests. "
                             "Use the reviewed behavior and existing repository conventions to "
                             "create a runnable new test file with edit_file. Supply its path "
                             "and complete new_text. Omit old_text to create the file.",
                         },
-                        *messages[1:],
+                        *messages[2:],
                     ]
                 elif (
                     scoped_pacing in {"edit", "readback"}
@@ -1347,11 +1458,12 @@ class PlainExecutor:
                         "Keep this turn to inspection so the next edit can use exact current text."
                     )
                     request_messages = [
+                        messages[0],
                         {
-                            **messages[0],
-                            "content": messages[0]["content"] + "\n\n" + guidance,
+                            **messages[1],
+                            "content": messages[1]["content"] + "\n\n" + guidance,
                         },
-                        *messages[1:],
+                        *messages[2:],
                     ]
                 native_error = None
                 try:
@@ -1474,7 +1586,7 @@ class PlainExecutor:
                             continue
                         if tree == baseline and not retried_empty_finish:
                             retried_empty_finish = True
-                            messages[0]["content"] += (
+                            messages[1]["content"] += (
                                 "\n\nThe checkout still has no patch. Make a concrete edit "
                                 "for the review request using edit_file before finishing."
                             )
@@ -1886,7 +1998,7 @@ class PlainExecutor:
                             workspace, budget, baseline, artifacts
                         )
                     if staged_tree == baseline:
-                        messages[0]["content"] += (
+                        messages[1]["content"] += (
                             "\n\nIf the checkout still has no draft patch, make a focused "
                             "edit for the requested repair with edit_file, then run the relevant checks."
                         )
@@ -1905,7 +2017,7 @@ class PlainExecutor:
                         REVIEW_EXTRA_TURNS_PER_THREAD
                         * (task.inline_review_threads - 1),
                     )
-                    messages[0]["content"] += (
+                    messages[1]["content"] += (
                         "\n\nThe draft now contains a source edit. Use the remaining "
                         "turns to address the outstanding inline review requests."
                     )
@@ -2145,8 +2257,11 @@ class PlainExecutor:
 
     def _run_checks(self, workspace, budget, commands, *, collect=False):
         checks = []
+        charge = getattr(budget, "charge_verification", False)
         for command in commands:
-            result = self._run_check_command(workspace, budget, command)
+            if charge:
+                budget.claim("command", budget.limits.commands)
+            result = self._run_check_command(workspace, budget, command, charge_retry=charge)
             checks.append(CheckEvidence(command, result.returncode, _combined(result)))
             if result.returncode and (not collect or not 0 < result.returncode < 125):
                 break
@@ -2244,6 +2359,36 @@ class PlainExecutor:
             except Exception:
                 logging.getLogger(__name__).debug("Optional regression callback comparison was unavailable")
         return CheckEvidence(command, 1, "A named assertion must fail on the ancestor. " + detail)
+
+    def _verify_group(self, task, archive, budget, patch):
+        from .review_groups import group_proof
+
+        proofs = {}
+        identities = set()
+        for key, selector in task.group_selectors:
+            command = next((argv for argv in task.pull_checks if argv[-1] == selector), None)
+            if command is None:
+                raise GroupProofMissing("The member's trusted acceptance check has changed")
+            reports = []
+            for candidate, expected in ((None, 1), (patch, 0)):
+                with self.verification_runner.workspace(archive, budget.remaining, budget.cancelled) as workspace:
+                    self._stage_baseline(workspace, budget)
+                    if candidate:
+                        self._git(workspace, budget, "apply", "--index", "--binary", data=candidate)
+                    report = f".git/gha-member-{uuid4().hex}.xml"
+                    insert = command.index("--") if "--" in command else len(command) - 1
+                    argv = (*command[:insert], f"--junitxml={report}", *command[insert:])
+                    check = self._run_checks(workspace, budget, (argv,))[0]
+                    if check.returncode != expected:
+                        raise GroupProofMissing("The group member did not fail on the base and pass with the candidate")
+                    xml = self._command(workspace, budget, ("cat", report), checked=False)
+                    reports.append(xml.stdout if xml.returncode == 0 else b"")
+            proof = group_proof(*reports)
+            if not proof or proof[0] in identities:
+                raise GroupProofMissing("Every member needs a distinct named assertion that the candidate fixes")
+            identities.add(proof[0])
+            proofs[key] = proof[1]
+        return proofs
 
     def _verify(self, task, archive, budget, patch, refinement=None, *, actor=None):
         if not patch:
@@ -2453,6 +2598,7 @@ class PlainExecutor:
                 )
                 error.checks = tuple(checks)
             raise error
+        group_proofs = self._verify_group(task, archive, budget, patch) if task.group_selectors else {}
         routes, usage = budget.route_usage()
         return ExecutionResult(
             patch,
@@ -2461,6 +2607,7 @@ class PlainExecutor:
             usage,
             hashlib.sha256(patch).hexdigest(),
             refinement,
+            group_proofs=group_proofs,
             regression_counterexample=budget.regression_counterexample,
         )
 
@@ -2471,16 +2618,24 @@ class Harness2Executor(PlainExecutor):
         task: TaskSnapshot,
         checkout: Path,
         cancelled: Callable[[], bool] = lambda: False,
-    ) -> ExecutionResult:
+    ) -> ExecutionResult | AlreadySatisfied:
         from .harness2_adapter import refine, verify_review_repair
 
-        budget = _Budget(self.limits, cancelled, task)
+        budget = _Budget(
+            self.limits, cancelled, task,
+            charge_verification=task.verify_before_refinement and not task.verify_base_first,
+        )
+        if proof := self._prove_already_satisfied(task, checkout, budget):
+            return proof
         archive = self._archive(task, checkout, budget)
         task = self._pin_regression(task, checkout, budget)
         try:
             if task.verify_base_first:
                 return verify_review_repair(self, task, archive, budget)
-            patch, evidence, actor, resumed_base = refine(self, task, archive, budget)
+            candidate = refine(self, task, archive, budget)
+            if isinstance(candidate, ExecutionResult):
+                return candidate
+            patch, evidence, actor, resumed_base = candidate
         except _RequestBudgetExceeded as error:
             budget.reject(error, None, latest=True)
         try:
@@ -2490,6 +2645,8 @@ class Harness2Executor(PlainExecutor):
             _CandidateOutputError,
             _VerificationRejected,
         ) as rejected:
+            if task.verify_before_refinement:
+                rejected.refinement = evidence
             if isinstance(rejected, LimitExceeded) or resumed_base is None:
                 raise
             base_patch, base_actor = resumed_base
@@ -2524,3 +2681,7 @@ class Harness2Executor(PlainExecutor):
                 if isinstance(base_error, LimitExceeded):
                     raise
                 raise rejected from base_error
+        except ExecutionError as error:
+            if task.verify_before_refinement:
+                error.refinement = evidence
+            raise

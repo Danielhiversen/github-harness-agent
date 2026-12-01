@@ -11,10 +11,12 @@ def post_question(api, journal, authorize, repo, issue, question, bot_login):
     return post_once(api, journal, authorize, repo, issue, bot_login, f"issue-question:{key}", marker, text)
 
 
-def post_once(api, journal, authorize, repo, issue, bot_login, journal_key, marker, text):
-    path = f"/repos/{repo}/issues/{issue}/comments"
+def post_once(api, journal, authorize, repo, issue, bot_login, journal_key, marker, text, *,
+              path=None, post_path=None):
+    path = path or f"/repos/{repo}/issues/{issue}/comments"
+    post_path = post_path or path
     body = f"{text}\n\n{marker}"
-    journal.begin(journal_key, {"path": path, "body": body})
+    journal.begin(journal_key, {"path": post_path, "body": body})
     if previous := journal.get(journal_key).get("result"):
         return previous["id"]
 
@@ -31,7 +33,7 @@ def post_once(api, journal, authorize, repo, issue, bot_login, journal_key, mark
     if comment is None:
         authorize()
         try:
-            comment = api.rest("POST", path, json={"body": body})
+            comment = api.rest("POST", post_path, json={"body": body})
         except GitHubError:
             comment = lookup()
             if comment is None:
@@ -40,8 +42,10 @@ def post_once(api, journal, authorize, repo, issue, bot_login, journal_key, mark
     return comment["id"]
 
 
-def maintainer_answer(api, repo, issue, question, bot_login, authorized, *, reserve_mentions=False):
-    for comment in api.paginate(f"/repos/{repo}/issues/{issue}/comments"):
+def maintainer_answer(api, repo, issue, question, bot_login, authorized, *, reserve_mentions=False,
+                      reserved=None, path=None, matches=None):
+    path = path or f"/repos/{repo}/issues/{issue}/comments"
+    for comment in api.paginate(path):
         if comment["id"] <= question["comment_id"]:
             continue
         user = comment.get("user") or {}
@@ -50,6 +54,10 @@ def maintainer_answer(api, repo, issue, question, bot_login, authorized, *, rese
         if (
             body
             and not (reserve_mentions and has_mention(comment.get("body"), bot_login))
+            and not (reserved and reserved(
+                comment["id"], comment.get("body"), comment.get("updated_at") or comment.get("created_at")
+            ))
+            and (matches is None or matches(comment))
             and login
             and login.casefold() != bot_login.casefold()
             and user.get("type") != "Bot"

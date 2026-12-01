@@ -5,9 +5,11 @@ import sqlite3
 import time
 import uuid
 from contextlib import contextmanager
+from datetime import datetime, timezone
 
-from .activity import ACTIVITY_TABLE, USAGE_TABLE, token_counts
+from .activity import ACTIVITY_TABLE, ATTEMPT_TABLE, READ_METRICS_TABLE, USAGE_TABLE, token_counts
 from .first_pr import has_bug_label
+from .mentions import mention_revision_matches
 
 
 class LeaseLost(RuntimeError):
@@ -32,6 +34,10 @@ CREATE TABLE IF NOT EXISTS tasks(
     token TEXT, expires REAL, due REAL, data TEXT, attempts INTEGER,
     kind TEXT NOT NULL DEFAULT 'issue' CHECK(kind IN ('issue', 'pull', 'mention')),
     PRIMARY KEY(repo,kind,issue));
+"""
+
+_WATCHER_SUBJECT = """
+    ((kind='pull' AND issue=?) OR (kind='issue' AND json_extract(data,'$.pull')=?))
 """
 
 
@@ -61,7 +67,15 @@ class Store:
             """)
             db.execute(ACTIVITY_TABLE)
             db.execute(USAGE_TABLE)
+            usage_columns = {column["name"] for column in db.execute("PRAGMA table_info(model_usage)")}
+            if "cached_input_tokens" not in usage_columns:
+                db.execute("ALTER TABLE model_usage ADD COLUMN cached_input_tokens INTEGER")
+            if "revision" not in usage_columns:
+                db.execute("ALTER TABLE model_usage ADD COLUMN revision TEXT")
+            db.execute(ATTEMPT_TABLE)
+            db.execute(READ_METRICS_TABLE)
             db.execute("CREATE INDEX IF NOT EXISTS usage_job ON model_usage(repo,kind,issue)")
+            db.execute("CREATE INDEX IF NOT EXISTS attempt_call ON model_attempts(call)")
             if db.execute("PRAGMA user_version").fetchone()[0] == 0:
                 columns = {c["name"] for c in db.execute("PRAGMA table_info(tasks)")}
                 if columns:
@@ -78,6 +92,14 @@ class Store:
             db.execute("""CREATE INDEX IF NOT EXISTS issue_body_mentions
                           ON tasks(repo,json_extract(data,'$.mention.number'))
                           WHERE kind='mention' AND json_extract(data,'$.mention.source')='issue'""")
+            db.execute("""CREATE INDEX IF NOT EXISTS mention_source
+                          ON tasks(repo,json_extract(data,'$.mention.source'),json_extract(data,'$.mention.id'))
+                          WHERE kind='mention'""")
+            db.execute("""CREATE TABLE IF NOT EXISTS pull_wakes(
+                          repo TEXT, pull INTEGER, generation INTEGER, PRIMARY KEY(repo,pull))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS issue_publishers(
+                          repo TEXT, issue INTEGER, owner_kind TEXT, owner_number INTEGER,
+                          claimed_at REAL, pull INTEGER, PRIMARY KEY(repo,issue))""")
 
     @contextmanager
     def tx(self):
@@ -91,7 +113,7 @@ class Store:
         finally:
             db.close()
 
-    def receive(self, delivery, event, payload, *, ci_failure=None):
+    def receive(self, delivery, event, payload, *, ci_failure=None, pull_wake=None):
         with self.tx() as db:
             now = self.clock()
             inbox = db.execute(
@@ -103,15 +125,18 @@ class Store:
             mention = payload.get("_agent_mention")
             if isinstance(mention, dict):
                 repo = payload["repository"]["full_name"]
-                data = {"stage": "mention", "mention": mention, "delivery": delivery}
-                title = (payload.get("issue") or {}).get("title")
-                if mention.get("source") == "issue" and isinstance(title, str):
-                    data["issue_title_at_mention"] = title
-                    _supersede_unstarted_assignment(db, repo, mention["number"], title, mention["body"])
-                db.execute(
-                    """INSERT INTO tasks VALUES(?,?,'queued',1,NULL,0,?,?,0,'mention')""",
-                    (repo, inbox.lastrowid, now, json.dumps(data)),
-                )
+                if not self._find_mention(db, repo, mention, include_cancelled=True):
+                    data = {"stage": "mention", "mention": mention, "delivery": delivery}
+                    title = (payload.get("issue") or {}).get("title")
+                    if mention.get("source") == "issue" and isinstance(title, str):
+                        data["issue_title_at_mention"] = title
+                        _supersede_unstarted_assignment(db, repo, mention["number"], title, mention["body"])
+                    db.execute(
+                        """INSERT INTO tasks VALUES(?,?,'queued',1,NULL,0,?,?,0,'mention')""",
+                        (repo, inbox.lastrowid, now, json.dumps(data)),
+                    )
+            if pull_wake is not None:
+                self._wake_pull(db, payload["repository"]["full_name"], pull_wake, now)
             if ci_failure is not None:
                 sha, key = ci_failure
                 db.execute(
@@ -129,6 +154,48 @@ class Store:
                     ),
                 )
             return True
+
+    @staticmethod
+    def _find_mention(db, repo, mention, *, include_cancelled=False):
+        source, identifier = mention.get("source"), mention.get("id")
+        if not source or not identifier:
+            return False
+        rows = db.execute(
+            """SELECT state,json_extract(data,'$.mention') AS mention FROM tasks
+               WHERE repo=? AND kind='mention' AND json_extract(data,'$.mention.source')=?
+               AND json_extract(data,'$.mention.id')=?""",
+            (repo, source, identifier),
+        )
+        return any(
+            (include_cancelled or row["state"] != "cancelled")
+            and mention_revision_matches(json.loads(row["mention"]), mention)
+            for row in rows
+        )
+
+    def owns_mention_revision(self, repo, source, identifier, body, revision_at=None):
+        with self.tx() as db:
+            return self._find_mention(db, repo, {
+                "source": source, "id": identifier, "body": body, "revision_at": revision_at,
+            })
+
+    @staticmethod
+    def _wake_pull(db, repo, pull, now):
+        db.execute(
+            """INSERT INTO pull_wakes VALUES(?,?,1)
+               ON CONFLICT(repo,pull) DO UPDATE SET generation=generation+1""",
+            (repo, pull),
+        )
+        db.execute(
+            f"""UPDATE tasks SET due=MIN(due,?) WHERE repo=? AND {_WATCHER_SUBJECT}
+                AND state='queued' AND json_extract(data,'$.stage')='watch'
+                AND COALESCE(json_extract(data,'$.retry_at'),0)<=?""",
+            (now, repo, pull, pull, now),
+        )
+
+    @staticmethod
+    def _pull_wake(db, repo, pull):
+        row = db.execute("SELECT generation FROM pull_wakes WHERE repo=? AND pull=?", (repo, pull)).fetchone()
+        return row[0] if row else 0
 
     def events(self):
         with self.tx() as db:
@@ -203,6 +270,175 @@ class Store:
             ).fetchone()
             return json.loads(row[0]) if row and row[0] else None
 
+    def has_waiting_question(self, repo, issue):
+        with self.tx() as db:
+            return bool(db.execute(
+                """SELECT 1 FROM tasks WHERE repo=? AND state='waiting'
+                   AND ((kind='issue' AND issue=?)
+                    OR (kind='mention' AND json_extract(data,'$.mention.number')=?))
+                   AND json_extract(data,'$.issue_question.comment_id') IS NOT NULL""",
+                (repo, issue, issue),
+            ).fetchone())
+
+    def waiting_mentions(self, repo):
+        with self.tx() as db:
+            return [
+                {**dict(row), "data": json.loads(row["data"])}
+                for row in db.execute("SELECT * FROM tasks WHERE repo=? AND kind='mention' AND state='waiting'", (repo,))
+            ]
+
+    def resume_mention(self, row, answer):
+        data = row["data"]
+        question = data.pop("issue_question")
+        data.setdefault("issue_clarifications", []).append({
+            "question": question["text"], "answer": answer["body"],
+            "author": answer["author"], "comment_id": answer["id"],
+        })
+        with self.tx() as db:
+            db.execute(
+                """UPDATE tasks SET data=?,state='queued',due=?,generation=generation+1
+                   WHERE repo=? AND kind='mention' AND issue=? AND state='waiting' AND generation=?""",
+                (json.dumps(data), self.clock(), row["repo"], row["issue"], row["generation"]),
+            )
+
+    def claim_issue_publication(self, job, issue, *, reserve=True):
+        """Return this job's claim, or the owner preventing a second issue PR."""
+        with self.tx() as db:
+            if not db.execute("SELECT 1 FROM tasks WHERE token=? AND expires>?", (job["token"], self.clock())).fetchone():
+                raise LeaseLost()
+            repo, kind, number = job["repo"], job["kind"], job["issue"]
+            claim = db.execute(
+                """SELECT p.*, t.state, t.data FROM issue_publishers AS p
+                   LEFT JOIN tasks AS t ON t.repo=p.repo AND t.kind=p.owner_kind AND t.issue=p.owner_number
+                   WHERE p.repo=? AND p.issue=?""", (repo, issue),
+            ).fetchone()
+            if claim and (claim["owner_kind"], claim["owner_number"]) == (kind, number):
+                return None
+            if claim and claim["state"] in {"cancelled", "complete", "superseded"} and not claim["pull"]:
+                operations = json.loads(claim["data"] or "{}").get("github_operations", {})
+                # After the PR creation intent was saved, a GitHub POST could have
+                # succeeded even if the worker never saved the response.
+                if not any(key.startswith("pull:") for key in operations):
+                    db.execute("DELETE FROM issue_publishers WHERE repo=? AND issue=?", (repo, issue))
+                    claim = None
+            if claim:
+                return claim["pull"] or False
+            previous = db.execute(
+                """SELECT issue,kind,json_extract(data,'$.pull') AS pull FROM tasks
+                   WHERE repo=? AND state NOT IN ('complete','cancelled','superseded')
+                   AND ((kind='issue' AND issue=? AND json_extract(data,'$.pull') IS NOT NULL)
+                    OR (kind='pull' AND ? IN (SELECT value FROM json_each(data,'$.linked_issues'))))
+                   AND NOT (kind=? AND issue=?) LIMIT 1""",
+                (repo, issue, issue, kind, number),
+            ).fetchone()
+            if previous:
+                return previous["pull"]
+            if reserve:
+                db.execute("INSERT INTO issue_publishers VALUES(?,?,?,?,?,NULL)", (repo, issue, kind, number, self.clock()))
+            return None
+
+    def issue_pull_requests(self, repo, issue, pull):
+        """Return local provenance and requests associated with this issue's exact pull."""
+        with self.tx() as db:
+            rows = db.execute(
+                """SELECT kind,data FROM tasks WHERE repo=? AND (
+                    (kind='pull' AND issue=? AND (
+                        json_extract(data,'$.mention_issue')=? OR
+                        ? IN (SELECT value FROM json_each(data,'$.linked_issues'))
+                    )) OR
+                    (kind='issue' AND issue=? AND json_extract(data,'$.pull')=?) OR
+                    (kind='mention' AND json_extract(data,'$.mention.kind')='issue'
+                     AND json_extract(data,'$.mention.number')=? AND json_extract(data,'$.pull')=?)
+                )""",
+                (repo, pull, issue, issue, issue, pull, issue, pull),
+            )
+            return [(row["kind"], json.loads(row["data"])) for row in rows]
+
+    def bind_issue_followup(self, job, pull, branch):
+        """Serialize a routed issue mention with work already leased on its pull."""
+        with self.tx() as db:
+            now = self.clock()
+            if not db.execute("SELECT 1 FROM tasks WHERE token=? AND expires>?", (job["token"], now)).fetchone():
+                raise LeaseLost()
+            if db.execute(
+                f"""SELECT 1 FROM tasks WHERE repo=? AND state='running' AND expires>? AND token!=?
+                    AND ({_WATCHER_SUBJECT} OR (kind='mention' AND ? IN
+                        (json_extract(data,'$.mention.number'),json_extract(data,'$.pull'))))""",
+                (job["repo"], now, job["token"], pull, pull, pull),
+            ).fetchone():
+                return False
+            data = job["data"]
+            data.update(followup_pull={"number": pull, "branch": branch}, pull=pull, branch=branch)
+            db.execute("UPDATE tasks SET data=? WHERE token=?", (json.dumps(data), job["token"]))
+            return True
+
+    def record_issue_followup(self, job, pull, previous_head, commit, checks):
+        """Refresh the idle watcher's verified head without replacing an active repair."""
+        with self.tx() as db:
+            if not db.execute("SELECT 1 FROM tasks WHERE token=? AND expires>?", (job["token"], self.clock())).fetchone():
+                raise LeaseLost()
+            db.execute(
+                f"""UPDATE tasks SET data=json_set(data,'$.last_commit',?,'$.last_checks',json(?))
+                    WHERE repo=? AND {_WATCHER_SUBJECT} AND state='queued'
+                    AND json_extract(data,'$.stage')='watch'
+                    AND (json_extract(data,'$.last_commit') IS NULL
+                         OR json_extract(data,'$.last_commit') IN (?,?))""",
+                (commit, json.dumps(checks), job["repo"], pull, pull, previous_head, commit),
+            )
+    def record_issue_publication(self, job, issue, pull, *, watcher=None):
+        """Associate the verified PR and seed its watcher in one fenced transaction."""
+        with self.tx() as db:
+            if not db.execute("SELECT 1 FROM tasks WHERE token=? AND expires>?", (job["token"], self.clock())).fetchone():
+                raise LeaseLost()
+            claim = db.execute(
+                """SELECT claimed_at FROM issue_publishers
+                   WHERE repo=? AND issue=? AND owner_kind=? AND owner_number=?""",
+                (job["repo"], issue, job["kind"], job["issue"]),
+            ).fetchone()
+            if claim is None:
+                raise LeaseLost("Issue publication claim was superseded")
+            db.execute("UPDATE issue_publishers SET pull=? WHERE repo=? AND issue=?", (pull, job["repo"], issue))
+            if watcher is None:
+                return
+            # A named-account scan can discover this exact PR after the remote
+            # POST but before the publishing worker records the handoff.
+            existing = db.execute(
+                "SELECT data FROM tasks WHERE repo=? AND kind='pull' AND issue=?", (job["repo"], pull)
+            ).fetchone()
+            cutoff = datetime.fromtimestamp(claim["claimed_at"], timezone.utc).isoformat()
+            if existing:
+                live = json.loads(existing["data"])
+                if live["branch"] != watcher["branch"] or live["author"] != watcher["author"]:
+                    raise ValueError("Published pull does not match its watcher")
+                if live.get("mention_issue") == issue:
+                    return
+                watcher = {**watcher, **live, "mention_issue": issue,
+                           "adopted_at": min(cutoff, live.get("adopted_at") or cutoff)}
+                watcher.pop("assignment_issues", None)
+                db.execute(
+                    """UPDATE tasks SET data=?,generation=generation+1,token=NULL,
+                       state=CASE WHEN state='running' THEN 'queued' ELSE state END
+                       WHERE repo=? AND kind='pull' AND issue=?""",
+                    (json.dumps(watcher), job["repo"], pull),
+                )
+            else:
+                watcher["adopted_at"] = cutoff
+                db.execute("INSERT INTO tasks VALUES(?,?,'queued',1,NULL,0,?,?,0,'pull')",
+                           (job["repo"], pull, self.clock(), json.dumps(watcher)))
+
+    def retire_closed_issue_pull(self, job, issue, pull):
+        """Release ownership after the published pull request is confirmed closed."""
+        with self.tx() as db:
+            if not db.execute("SELECT 1 FROM tasks WHERE token=? AND expires>?", (job["token"], self.clock())).fetchone():
+                raise LeaseLost()
+            db.execute("DELETE FROM issue_publishers WHERE repo=? AND issue=? AND pull=?",
+                       (job["repo"], issue, pull))
+            db.execute(
+                f"""UPDATE tasks SET state='complete',token=NULL,generation=generation+1
+                    WHERE repo=? AND {_WATCHER_SUBJECT} AND state NOT IN ('complete','superseded')""",
+                (job["repo"], pull, pull),
+            )
+
     def refresh_issue(self, repo, issue, current, *, answer=None, bug_label="bug"):
         """Fence stale leases and keep only reusable, unverified draft work after edits."""
         with self.tx() as db:
@@ -230,6 +466,7 @@ class Store:
             if data.get("pull") or data.get("stage") != "implement":
                 return False
             if edited:
+                data.pop("pending_answer", None)
                 data["issue_revision_previous"] = {
                     "title": data.get("title", ""),
                     "body": data.get("body", ""),
@@ -300,6 +537,13 @@ class Store:
                 "SELECT * FROM tasks WHERE repo=? AND kind='pull' AND issue=?",
                 (repo, pull),
             ).fetchone()
+            known = json.loads(existing["data"]) if existing else None
+            if existing and (
+                existing["state"] == "running"
+                or known["branch"] != data["branch"]
+                or known["author"] != data["author"]
+            ):
+                return False
             active_issue_jobs = db.execute(
                 """SELECT issue,state,expires,due,data FROM tasks WHERE repo=? AND kind='issue'
                    AND state NOT IN ('complete','superseded')""",
@@ -325,7 +569,7 @@ class Store:
                 if job["state"] == "running" and job["expires"] > now:
                     return False
                 replacements.append(job["issue"])
-                if owned_pull == pull or same_branch:
+                if (owned_pull == pull or same_branch) and not (known or {}).get("mention_issue"):
                     data["assignment_issues"] = sorted(
                         {*data.get("assignment_issues", ()), job["issue"]}
                     )
@@ -338,6 +582,8 @@ class Store:
                     )
                     for key in (
                         "allowed_rounds",
+                        "allowed_ci_rounds",
+                        "ci_round",
                         "seen",
                         "threads",
                         "round",
@@ -345,8 +591,10 @@ class Store:
                         "last_checks",
                         "last_target",
                         "last_evidence",
+                        "last_review_paths",
                         "github_operations",
                         "review_outcomes",
+                        "review_questions",
                         "active_review_key",
                         "deferred_review_keys",
                         "last_error",
@@ -399,14 +647,7 @@ class Store:
                     (repo, issue),
                 )
             if existing is not None:
-                if existing["state"] == "running":
-                    return False
-                previous = json.loads(existing["data"])
-                if (
-                    previous["branch"] != data["branch"]
-                    or previous["author"] != data["author"]
-                ):
-                    return False
+                previous = known
                 previous["linked_issues"] = data["linked_issues"]
                 if data.get("assignment_issues"):
                     previous["assignment_issues"] = sorted({
@@ -545,9 +786,12 @@ class Store:
                       (busy.kind='mention' AND json_extract(busy.data,'$.mention.number') IN
                         (COALESCE(json_extract(tasks.data,'$.mention.number'),tasks.issue),
                          json_extract(tasks.data,'$.pull')))
-                      OR (tasks.kind='mention' AND busy.kind!='mention'
-                        AND json_extract(tasks.data,'$.mention.number') IN
+                      OR (tasks.kind='mention' AND json_extract(tasks.data,'$.mention.number') IN
                         (busy.issue,json_extract(busy.data,'$.pull')))
+                      OR json_extract(busy.data,'$.pull') IN
+                        (COALESCE(json_extract(tasks.data,'$.mention.number'),tasks.issue),
+                         json_extract(tasks.data,'$.pull'))
+                      OR (busy.kind='pull' AND busy.issue=json_extract(tasks.data,'$.pull'))
                     )
                 )"""
                 + selection
@@ -569,29 +813,120 @@ class Store:
                 WHERE repo=? AND issue=? AND kind=?""",
                 (token, now + ttl, row["repo"], row["issue"], row["kind"]),
             )
-            return {**dict(row), "data": json.loads(row["data"]), "token": token}
+            data = json.loads(row["data"])
+            pull_number = row["issue"] if row["kind"] == "pull" else data.get("pull")
+            return {**dict(row), "data": data, "token": token,
+                    "pull_wake": self._pull_wake(db, row["repo"], pull_number)}
+
+    def review_usage(self, job, revision):
+        """Read observed cost across the leases that handled this exact review revision."""
+        with self.tx() as db:
+            rows = db.execute(
+                """SELECT SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)) AS tokens,
+                          COUNT(*)-SUM(complete) AS incomplete
+                   FROM model_usage WHERE repo=? AND kind=? AND issue=? AND (
+                       revision=? OR EXISTS (
+                           SELECT 1 FROM json_each(CASE WHEN json_valid(revision) THEN revision ELSE '[]' END)
+                           WHERE value=?
+                       )
+                   )
+                   GROUP BY lease ORDER BY MAX(rowid)""",
+                (job["repo"], job["kind"], job["issue"], revision, revision),
+            ).fetchall()
+        return {
+            "reported_tokens": sum(row["tokens"] for row in rows),
+            "incomplete_calls": sum(row["incomplete"] for row in rows),
+            "last_lease_tokens": rows[-1]["tokens"] if rows and rows[-1]["incomplete"] == 0 else None,
+        }
+
+    def lease_model_calls(self, job):
+        with self.tx() as db:
+            return db.execute(
+                """SELECT COUNT(*) FROM model_usage WHERE repo=? AND kind=? AND issue=? AND lease=?""",
+                (job["repo"], job["kind"], job["issue"], job["token"]),
+            ).fetchone()[0]
+
+    @staticmethod
+    def _merge_model_usage(db, call, lease, inputs, outputs, cached, complete=None):
+        db.execute(
+            """UPDATE model_usage SET
+               input_tokens=coalesce(max(input_tokens,:inputs),input_tokens,:inputs),
+               output_tokens=coalesce(max(output_tokens,:outputs),output_tokens,:outputs),
+               cached_input_tokens=coalesce(max(cached_input_tokens,:cached),cached_input_tokens,:cached),
+               complete=coalesce(:complete,complete) WHERE call=:call AND lease=:lease""",
+            {"inputs": inputs, "outputs": outputs, "cached": cached, "complete": complete,
+             "call": call, "lease": lease},
+        )
 
     def observe_model(self, job, call, phase, role, provider, model, usage=None):
         key = (job["repo"], job["kind"], job["issue"])
+        data = job["data"]
+        members = data.get("active_group", {}).get("selectors")
+        revision = data.get("active_review_key")
+        if members:
+            revision = json.dumps(list(members))
+        elif revision:
+            original = next((item.get("clarifies") for item in data.get("feedback", ()) if item["key"] == revision), None)
+            if original:
+                revision = json.dumps([revision, original])
         with self.tx() as db:
             now = self.clock()
             owns_job = db.execute(
                 "SELECT 1 FROM tasks WHERE token=? AND expires>?", (job["token"], now)
             ).fetchone() is not None
+            if phase == "read_metrics":
+                db.execute(
+                    """INSERT OR IGNORE INTO model_read_metrics SELECT call,?,? FROM model_usage
+                       WHERE call=? AND lease=?""",
+                    (usage["read_requests"], usage["repeat_reads"], call, job["token"]),
+                )
+                return
+            if phase == "upstream_start":
+                if not owns_job:
+                    raise LeaseLost()
+                db.execute(
+                    """INSERT OR IGNORE INTO model_attempts
+                       (id,call,lease,revision,role,provider,model,request_bytes,max_output_tokens)
+                       VALUES (?,?,?,?,?,?,?,?,?)""",
+                    (
+                        usage["id"], call, job["token"], revision or data.get("delivery"), role, provider, model,
+                        usage["request_bytes"], usage.get("max_output_tokens"),
+                    ),
+                )
+                return
+            if phase == "upstream_finish":
+                measured = usage.get("usage") or {}
+                inputs, outputs, complete = token_counts(measured)
+                db.execute(
+                    """UPDATE model_attempts SET outcome=?,input_tokens=?,output_tokens=?,
+                       cached_input_tokens=?,complete=? WHERE id=? AND call=? AND lease=?""",
+                    (
+                        usage["outcome"], inputs, outputs, measured.get("cached_input_tokens"),
+                        complete, usage["id"], call, job["token"],
+                    ),
+                )
+                # Persist the known portion immediately. The gateway may never deliver a
+                # terminal exchange after a crash, but the finished attempts are durable.
+                totals = db.execute(
+                    """SELECT sum(input_tokens),sum(output_tokens),sum(cached_input_tokens)
+                       FROM model_attempts WHERE call=? AND lease=?""",
+                    (call, job["token"]),
+                ).fetchone()
+                self._merge_model_usage(db, call, job["token"], *totals)
+                return
             if owns_job and phase in {"start", "end", "success"}:
                 db.execute(
-                    "INSERT OR IGNORE INTO model_usage VALUES (?,?,?,?,?,NULL,NULL,0)",
-                    (call, *key, job["token"]),
+                    """INSERT OR IGNORE INTO model_usage (call,repo,kind,issue,lease,complete,revision)
+                       VALUES (?,?,?,?,?,0,?)""",
+                    (call, *key, job["token"], revision),
                 )
             finished = phase in {"end", "success"}
             if finished:
                 inputs, outputs, complete = token_counts(usage)
                 # A fenced call can still report tokens spent under its original
                 # lease, including after the PR job has adopted the usage row.
-                db.execute(
-                    """UPDATE model_usage SET input_tokens=?, output_tokens=?, complete=?
-                       WHERE call=? AND lease=?""",
-                    (inputs, outputs, complete, call, job["token"]),
+                self._merge_model_usage(
+                    db, call, job["token"], inputs, outputs, (usage or {}).get("cached_input_tokens"), complete,
                 )
             if finished and owns_job:
                 db.execute(
@@ -618,11 +953,16 @@ class Store:
     def save(self, job, state="running", delay=0):
         with self.tx() as db:
             now = self.clock()
+            data = job["data"]
+            if state == "queued" and data.get("stage") == "watch" and not data.get("retry_at"):
+                number = job["issue"] if job["kind"] == "pull" else data.get("pull")
+                if self._pull_wake(db, job["repo"], number) > job.get("pull_wake", 0):
+                    delay = 0
             changed = db.execute(
                 """UPDATE tasks SET data=?,state=?,due=?, token=?
                 WHERE token=? AND expires>?""",
                 (
-                    json.dumps(job["data"]),
+                    json.dumps(data),
                     state,
                     now + delay,
                     job["token"] if state == "running" else None,

@@ -9,9 +9,15 @@ import pytest
 from fastapi.testclient import TestClient
 
 from github_harness_agent.activity import status
+from github_harness_agent import controller as controller_module
+from github_harness_agent.answers import Citation, VerifiedAnswer
 from github_harness_agent.controller import Controller, git
-from github_harness_agent.executor import CheckEvidence
+from github_harness_agent.executor import CheckEvidence, Limits, NeedsClarification
 from github_harness_agent.github import GitHubError
+from github_harness_agent.mention_task import refresh_waiting_mentions
+from github_harness_agent.cli import _defer_provider
+from github_harness_agent.providers import ProviderExhausted
+from github_harness_agent.reviews import Feedback, ReviewBatch
 from github_harness_agent.store import LeaseLost, Store
 from github_harness_agent.webhooks import create_app
 
@@ -107,6 +113,9 @@ class LocalGitHub(FakeGitHub):
         self.refs[branch] = sha
         if branch == "topic":
             self.subject["head"]["sha"] = sha
+        for pull in self.pulls:
+            if pull["head"].get("ref") == branch:
+                pull["head"]["sha"] = sha
         self.updates.append((branch, expected_head, sha))
 
 
@@ -186,7 +195,96 @@ def test_unassigned_issue_mention_creates_one_verified_pr(start):
     assert git(api.path, "show", sha + ":value") == b"two\n"
     assert len(api.pulls) == 1 and api.pulls[0]["draft"] is False
     assert api.pulls[0]["head"]["sha"] == sha and "Closes #3" in api.pulls[0]["body"]
-    assert state(store) == "complete" and store.claim() is None
+    assert f"/blob/{sha}/value#L1" in api.pulls[0]["body"]
+    assert state(store) == "complete"
+    assert f"/pull/{api.pulls[0]['number']}" in api.comments[-1]["body"]
+    watcher = store.claim()
+    assert watcher["kind"] == "pull" and watcher["issue"] == api.pulls[0]["number"]
+    assert watcher["data"]["last_commit"] == sha
+    assert not watcher["data"].get("assignment_issues")
+
+
+@pytest.mark.parametrize("case", ["duplicate", "distinct", "unsafe", "moved", "merged_duplicate", "closed_unmerged"])
+def test_issue_followup_uses_existing_pr_only_for_the_requested_change(start, monkeypatch, case):
+    store, api, editor, runner = start(kind="issue")
+    runner.run(store.claim())
+    pull = api.pulls[0]
+    branch, _, first = api.updates[0]
+    pull["head"].update(ref=branch, repo={"full_name": REPO})
+    pull["base"].update(sha=api.main, repo={"full_name": REPO})
+    pull["user"] = {"login": "other" if case == "unsafe" else BOT}
+    if case in {"merged_duplicate", "closed_unmerged"}:
+        pull["state"] = "closed"
+        pull["merged"] = case == "merged_duplicate"
+    if case == "closed_unmerged":
+        runner.config["mode"] = "shadow"
+    runner.config["pull_checks"] = {str(pull["number"]): [["acceptance-check"]]}
+    request = (
+        REQUEST if case in {"duplicate", "merged_duplicate", "closed_unmerged"}
+        else "@widget-helper change the display to three, as a separate request."
+    )
+    payload = delivery("issue_comment", request)
+    payload["comment"]["id"] = 50
+    original_rest = api.rest
+
+    def rest(method, path, **kwargs):
+        if method == "GET" and path.endswith("/issues/comments/50"):
+            return payload["comment"]
+        return original_rest(method, path, **kwargs)
+
+    def refashion(task, path, cancelled):
+        if case == "closed_unmerged":
+            assert task.checks == (("test",),)
+            assert task.base_sha == api.main
+        else:
+            assert task.checks == (("test",), ("acceptance-check",))
+            assert task.base_sha == pull["head"]["sha"]
+        assert git(path, "show", "HEAD:value") == (b"one\n" if case == "closed_unmerged" else b"two\n")
+        editor.bases.append(task.base_sha)
+        if case == "moved" and len(editor.bases) == 2:
+            git(api.path, "checkout", "--detach", first)
+            advanced = commit(api.path, "external", "Parallel change\n")
+            git(api.path, "update-ref", f"refs/heads/{branch}", advanced, first)
+            api.refs[branch] = pull["head"]["sha"] = advanced
+        (path / "value").write_text("two\n" if case == "closed_unmerged" else "three\n")
+        return SimpleNamespace(
+            patch=git(path, "diff"), checks=(CheckEvidence(("test",), 0, "ok"),),
+            usage={}, route_trace=(), refinement=None,
+        )
+
+    monkeypatch.setattr(api, "rest", rest)
+    monkeypatch.setattr(editor, "execute", refashion)
+    body = json.dumps(payload).encode()
+    key = b"fixture"
+    with TestClient(create_app(store, key, {REPO: runner.config}, BOT)) as client:
+        assert client.post("/webhook", content=body, headers={
+            "X-Hub-Signature-256": "sha256=" + hmac.new(key, body, hashlib.sha256).hexdigest(),
+            "X-GitHub-Event": "issue_comment", "X-GitHub-Delivery": "followup",
+        }).status_code == 202
+    runner.run(store.claim())
+    if case == "moved":
+        assert len(api.updates) == 1
+        runner.run(store.claim())
+    assert len(api.pulls) == 1
+    [followup] = status(store, REPO, delivery="followup")
+    if case == "closed_unmerged":
+        assert followup["state"] == "shadow_complete"
+        assert len(editor.bases) == 2 and len(api.updates) == 1
+        return
+    assert "#issuecomment-50" in api.comments[-1]["body"]
+    if case in {"distinct", "moved"}:
+        assert len(api.updates) == 2
+        assert len(editor.bases) == (3 if case == "moved" else 2)
+        assert api.updates[-1][:2] == (branch, editor.bases[-1])
+        assert git(api.path, "show", pull["head"]["sha"] + ":value") == b"three\n"
+        if case == "moved":
+            assert git(api.path, "show", pull["head"]["sha"] + ":external") == b"Parallel change\n"
+        assert followup["state"] == "complete" and "Updated" in api.comments[-1]["body"]
+    else:
+        assert len(editor.bases) == len(api.updates) == 1
+        assert followup["state"] == ("waiting" if case == "unsafe" else "complete")
+        if case == "merged_duplicate":
+            assert "closed pull request" in api.comments[-1]["body"]
 
 
 @pytest.mark.parametrize("fork", [False, True])
@@ -208,6 +306,7 @@ def test_pr_mention_builds_on_contributor_head(start, fork):
     else:
         assert branch == "topic" and api.refs_created == 0
         assert api.subject["head"]["sha"] == sha
+        assert len(api.comments) == 2 and sha in api.comments[1]["body"]
     assert api.refs["main"] == api.main and not api.pulls
     assert state(store) == "complete" and store.claim() is None
 
@@ -247,6 +346,275 @@ def test_pr_mention_recovers_after_push_without_repeating_edit(start, monkeypatc
     resumed = Store(store.path, lambda: 102)
     Controller(resumed, api, editor, runner.config, BOT).run(resumed.claim())
     assert state(resumed) == "complete"
+    assert len(api.updates) == len(editor.bases) == 1
+    assert len(api.comments) == 2 and api.updates[0][2] in api.comments[-1]["body"]
+
+
+def test_mixed_mention_answers_from_verified_commit_and_reuses_explanation(start, monkeypatch):
+    request = "@widget-helper change the displayed value to two and explain why the settings page shows two."
+    store, api, editor, runner = start(message=request, expected_text=request)
+    explained = []
+
+    def answer(task, checkout, *, cancelled):
+        assert git(checkout, "show", task.base_sha + ":value") == b"two\n"
+        explained.append(task.base_sha)
+        return VerifiedAnswer(
+            "The display reads the new value.",
+            (Citation("value", 1, 1, "two"),),
+            task.base_sha,
+        )
+
+    monkeypatch.setattr(editor, "answer", answer, raising=False)
+    original_rest = api.rest
+
+    def crash_after_reply(method, path, **kwargs):
+        result = original_rest(method, path, **kwargs)
+        if method == "POST" and path.endswith("/issues/3/comments"):
+            raise ControllerStopped
+        return result
+
+    with monkeypatch.context() as stopped:
+        stopped.setattr(api, "rest", crash_after_reply)
+        with pytest.raises(ControllerStopped):
+            runner.run(store.claim(ttl=1))
+    resumed = Store(store.path, lambda: 102)
+    Controller(resumed, api, editor, runner.config, BOT).run(resumed.claim())
+    assert explained == [api.updates[0][2]]
+    assert state(resumed) == "complete" and len(api.comments) == 2
+    assert "The display reads the new value." in api.comments[-1]["body"]
+    assert f"/blob/{explained[0]}/value#L1" in api.comments[-1]["body"]
+
+
+def test_existing_behavior_request_returns_pinned_evidence_without_writes(start, monkeypatch):
+    request = "@widget-helper verify that the display already reads one."
+    store, api, editor, runner = start(message=request, expected_text=request)
+    origin = api.refs["topic"]
+
+    def answer(task, checkout, *, cancelled):
+        assert task.base_sha == origin
+        assert git(checkout, "show", origin + ":value") == b"one\n"
+        return VerifiedAnswer("The display reads one.", (Citation("value", 1, 1, "one"),), origin)
+
+    monkeypatch.setattr(editor, "answer", answer, raising=False)
+    runner.run(store.claim())
+    assert state(store) == "complete" and not api.updates and not editor.bases
+    assert f"/blob/{origin}/value#L1" in api.comments[-1]["body"]
+
+
+def test_mixed_mention_clarification_keeps_verified_patch_without_another_edit(start, monkeypatch):
+    request = "@widget-helper change the displayed value to two and explain why the display reads two."
+    store, api, editor, runner = start(message=request, expected_text=request)
+    attempted = []
+
+    def answer(task, checkout, *, cancelled):
+        assert git(checkout, "show", task.base_sha + ":value") == b"two\n"
+        attempted.append(task.base_sha)
+        if len(attempted) == 1:
+            raise NeedsClarification("Which layer of the display should I explain?")
+        assert "Explain the settings layer." in task.instructions
+        return VerifiedAnswer("The settings layer reads the new value.",
+                              (Citation("value", 1, 1, "two"),), task.base_sha)
+
+    monkeypatch.setattr(editor, "answer", answer, raising=False)
+    runner.run(store.claim())
+    assert state(store) == "waiting" and not api.updates
+    api.comments.append({"id": 100, "body": "Explain the settings layer.",
+                         "user": {"type": "User", "login": "Operator"}})
+    refresh_waiting_mentions(api, store, REPO, runner.config, BOT)
+    runner.run(store.claim())
+    assert state(store) == "complete" and len(api.updates) == len(editor.bases) == 1
+    assert attempted == [api.updates[0][2]] * 2
+    assert "The settings layer reads the new value." in api.comments[-1]["body"]
+
+
+@pytest.mark.parametrize("incident", ["interruption", "outage", "coding_limit"])
+def test_mixed_explanation_retry_does_not_reedit_verified_bytes(start, monkeypatch, incident):
+    request = "@widget-helper change the displayed value to two and explain why it reads two."
+    store, api, editor, runner = start(message=request, expected_text=request)
+    calls = []
+
+    def answer(task, checkout, *, cancelled):
+        assert git(checkout, "show", task.base_sha + ":value") == b"two\n"
+        calls.append(task.base_sha)
+        if len(calls) == 1:
+            if incident == "interruption":
+                raise ControllerStopped
+            if incident == "outage":
+                task.observe_model("failed-answer", "start", "answer", None, None)
+                task.observe_model("failed-answer", "end", "answer", None, None,
+                                   {"input_tokens": 0, "output_tokens": 0})
+                raise ProviderExhausted(60_000, {"gateway": "cooldown"})
+        assert task.answer_request_limit == {"interruption": 3, "outage": 2, "coding_limit": 1}[incident]
+        return VerifiedAnswer("The settings use the new value.", (Citation("value", 1, 1, "two"),), task.base_sha)
+
+    monkeypatch.setattr(editor, "answer", answer, raising=False)
+    job = store.claim(ttl=1)
+    if incident == "interruption":
+        with pytest.raises(ControllerStopped):
+            runner.run(job)
+        resumed = Store(store.path, lambda: 102)
+    elif incident == "outage":
+        with pytest.raises(ProviderExhausted) as exhausted:
+            runner.run(job)
+        _defer_provider(store, job, exhausted.value, {"gateway"})
+        assert Store(store.path, lambda: 59_999).claim() is None
+        resumed = Store(store.path, lambda: 60_000)
+    else:
+        editor.limits = Limits(model_requests=1)
+        execute = editor.execute
+
+        def edit(task, checkout, cancelled):
+            task.observe_model("coding-call", "start", "coding", None, None)
+            task.observe_model("coding-call", "success", "coding", "gateway", "fixture",
+                               {"input_tokens": 5, "output_tokens": 3})
+            return execute(task, checkout, cancelled)
+
+        monkeypatch.setattr(editor, "execute", edit)
+        runner.run(job)
+        resumed = Store(store.path, store.clock)
+        assert not calls
+    assert len(editor.bases) == 1 and not api.updates and len(api.comments) == 1
+    Controller(resumed, api, editor, runner.config, BOT).run(resumed.claim())
+    assert state(resumed) == "complete" and len(editor.bases) == len(api.updates) == 1
+    assert calls == [api.updates[0][2]] * (1 if incident == "coding_limit" else 2)
+
+
+def test_mention_clarification_resumes_the_same_task(start):
+    store, api, editor, runner = start()
+
+    def ask():
+        editor.after_edit = None
+        raise NeedsClarification("What should the display show?")
+
+    editor.after_edit = ask
+    runner.run(store.claim())
+    assert state(store) == "waiting"
+    with store.tx() as db:
+        assert db.execute("SELECT count(*) FROM tasks").fetchone()[0] == 1
+    api.comments.append({"id": 100, "body": "Use two.", "user": {"type": "User", "login": "Operator"}})
+    refresh_waiting_mentions(api, store, REPO, runner.config, BOT)
+    runner.run(store.claim())
+    assert state(store) == "complete"
+    assert "Use two." in editor.tasks[-1].instructions
+    assert len(api.updates) == 1
+
+
+def test_issue_mention_recovers_watcher_after_github_created_the_pr(start):
+    store, api, editor, runner = start(kind="issue")
+    api.failure, api.stopped = "pull", True
+    with pytest.raises(ControllerStopped):
+        runner.run(store.claim(ttl=1))
+    assert len(api.pulls) == len(editor.bases) == 1
+    resumed = Store(store.path, lambda: 102)
+    Controller(resumed, api, editor, runner.config, BOT).run(resumed.claim())
+    assert len(api.pulls) == len(editor.bases) == 1
+    watcher = resumed.claim()
+    assert watcher["kind"] == "pull" and watcher["data"]["mention_issue"] == 3
+
+
+def test_issue_mention_recovers_existing_pull_watcher_when_request_is_withdrawn_after_creation(start):
+    store, api, editor, runner = start(kind="issue")
+    api.failure, api.stopped = "pull", True
+    with pytest.raises(ControllerStopped):
+        runner.run(store.claim(ttl=1))
+    pull = api.pulls[0]
+    branch = api.updates[0][0]
+    pull["head"].update(ref=branch, repo={"full_name": REPO})
+    pull["base"].update(sha=api.main, repo={"full_name": REPO})
+    pull["user"] = {"login": BOT}
+    api.trigger["body"] = "Withdrawing this request."
+    resumed = Store(store.path, lambda: 102)
+    with pytest.raises(LeaseLost):
+        Controller(resumed, api, editor, runner.config, BOT).run(resumed.claim())
+    assert state(resumed) == "cancelled" and len(api.pulls) == len(editor.bases) == 1
+    assert len(api.comments) == 1
+    watcher = resumed.claim()
+    assert watcher is not None and watcher["kind"] == "pull" and watcher["issue"] == pull["number"]
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_mention_created_pull_watcher_repairs_without_issue_assignment(start, monkeypatch, mixed):
+    store, api, editor, runner = start(kind="issue")
+    runner.run(store.claim())
+    pull = api.pulls[0]
+    branch = api.updates[0][0]
+    pull["head"].update(ref=branch, repo={"full_name": REPO})
+    pull["base"].update(sha=api.main, repo={"full_name": REPO})
+    pull["user"] = {"login": BOT}
+    replies = []
+    original_rest, original_paginate, original_push = api.rest, api.paginate, api.push
+
+    def rest(method, path, **kwargs):
+        if method == "POST" and path.endswith("/issues/21/comments"):
+            row = {"id": 208, "user": {"login": BOT}, **kwargs["json"]}
+            replies.append(row)
+            return row
+        return original_rest(method, path, **kwargs)
+
+    def paginate(path, params=None):
+        return replies if path.endswith("/issues/21/comments") else original_paginate(path, params)
+
+    def push(repo, path, branch, expected_head, sha, **kwargs):
+        original_push(repo, path, branch, expected_head, sha, **kwargs)
+        pull["head"]["sha"] = sha
+
+    request = "Change the value to three instead."
+    if mixed:
+        request += " Explain why the display reads three."
+    finding = Feedback("conversation:88:revision", "conversation:88", None, request, "maintainer")
+    monkeypatch.setattr(controller_module, "collect_reviews", lambda *args, **kwargs: ReviewBatch(
+        pull["head"]["sha"], (finding,),
+    ))
+    monkeypatch.setattr(api, "rest", rest)
+    monkeypatch.setattr(api, "paginate", paginate)
+    monkeypatch.setattr(api, "push", push)
+
+    def repair(task, path, cancelled):
+        assert finding.body in task.instructions
+        (path / "value").write_text("three\n")
+        return SimpleNamespace(
+            patch=git(path, "diff"), checks=(CheckEvidence(("test",), 0, "ok"),),
+            usage={}, route_trace=(), refinement=None,
+        )
+
+    def answer(task, checkout, *, cancelled):
+        assert mixed
+        assert git(checkout, "show", task.base_sha + ":value") == b"three\n"
+        return VerifiedAnswer(
+            "The new data supplies three.", (Citation("value", 1, 1, "three"),), task.base_sha,
+        )
+
+    monkeypatch.setattr(editor, "execute", repair)
+    monkeypatch.setattr(editor, "answer", answer, raising=False)
+    runner.run(store.claim())
+    assert len(api.pulls) == 1
+    assert git(api.path, "show", pull["head"]["sha"] + ":value") == b"three\n"
+    assert len(replies) == 1 and pull["head"]["sha"] in replies[0]["body"]
+    if mixed:
+        assert "The new data supplies three." in replies[0]["body"]
+
+
+def test_fork_mention_recovers_an_already_posted_reply_after_head_moves(start, monkeypatch):
+    store, api, editor, runner = start()
+    api.subject["head"]["repo"]["full_name"] = "contributor/widget"
+    api.refs.pop("topic")
+    original_rest = api.rest
+
+    def crash_after_reply(method, path, **kwargs):
+        result = original_rest(method, path, **kwargs)
+        if method == "POST" and path.endswith("/issues/3/comments"):
+            raise ControllerStopped
+        return result
+
+    with monkeypatch.context() as stopped:
+        stopped.setattr(api, "rest", crash_after_reply)
+        with pytest.raises(ControllerStopped):
+            runner.run(store.claim(ttl=1))
+    api.subject["head"]["sha"] = commit(api.path, "later", "new fork work\n")
+    resumed = Store(store.path, lambda: 102)
+    Controller(resumed, api, editor, runner.config, BOT).run(resumed.claim())
+    assert state(store) == "complete"
+    assert len(api.comments) == 2
     assert len(api.updates) == len(editor.bases) == 1
 
 

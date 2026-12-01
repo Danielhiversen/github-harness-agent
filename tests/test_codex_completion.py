@@ -40,7 +40,7 @@ def test_codex_budget_round_trips_a_harness_tool_result(tmp_path, monkeypatch):
             "id": "answer", "type": "agent_message", "text": json.dumps(reply),
         }}))
         print(json.dumps({"type": "turn.completed", "usage": {
-            "input_tokens": 6, "cached_input_tokens": 0, "output_tokens": 3,
+            "input_tokens": 6, "cached_input_tokens": 2, "output_tokens": 3,
         }}))
     """)
     )
@@ -84,8 +84,10 @@ def test_codex_budget_round_trips_a_harness_tool_result(tmp_path, monkeypatch):
     assert second.tool_calls == ()
     routes, usage = budget.route_usage()
     assert [route.route for route in routes] == ["codex-cli", "codex-cli"]
-    assert usage == {"input_tokens": 12, "output_tokens": 6}
-    assert [event[1] for event in events] == ["start", "attempt", "success"] * 2
+    assert usage == {"input_tokens": 12, "output_tokens": 6, "cached_input_tokens": 4}
+    assert [event[1] for event in events] == [
+        "start", "attempt", "upstream_start", "upstream_finish", "success"
+    ] * 2
 
 
 def test_missing_and_excluded_codex_executable(tmp_path, monkeypatch):

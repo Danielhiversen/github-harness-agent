@@ -6,10 +6,15 @@ bot_login = "your-github-app[bot]"
 installation_id = 12345
 mode = "shadow"
 backend = "plain"
+# Optional Harness2 trials, evaluated with matched replay before promotion.
+# verify_before_refinement = true
+# review_solver_fallback = true
 base = "main"
 # assignee = "assignable-account"  # Defaults to bot_login; may differ from App author.
 # Exact human GitHub logins allowed to start coding tasks by tagging bot_login.
 # mention_users = ["octocat", "another-maintainer"]
+# Optional review app identities, verified against GitHub's bot actor node IDs.
+# trusted_review_apps = { "reviewer[bot]" = "BOT_NODE_ID" }
 # Optional maintainer-applied label for issue tasks, including mentions.
 # label = "agent:ready"
 # Label that selects regression proof for a bug, independently of assignment.
@@ -19,6 +24,9 @@ worker_image = "your-tested-worker-image"
 # verification_image = "your-trusted-verification-image"
 worker_runtime = "runsc"
 model_requests = 40
+# max_review_attempts = 5
+# max_review_tokens = 20000  # Optional observed token budget for one review revision.
+# allowed_ci_rounds = 3
 # rollout_requests = 8  # Requires verification_image
 commands = 64
 checks = [["python", "-m", "unittest", "discover"]]
@@ -26,3 +34,9 @@ checks = [["python", "-m", "unittest", "discover"]]
 # regression_runner = ["/opt/review-checks/regression-report"]
 # Additional operator-owned acceptance checks for a particular PR.
 # pull_checks."42" = [["python", "-m", "pytest", "/opt/review-checks/test_contract.py"]]
+# To trial one shared fix, register distinct named pytest cases in pull_checks.
+# Use the exact revision keys reported by status, including their timestamps or hashes.
+# pull_checks."17" = [["pytest", "/opt/checks/test_parse.py::test_null"], ["pytest", "/opt/checks/test_parse.py::test_empty"]]
+# [repositories."example/project".review_groups."17".parser_input]
+# "FIRST_EXACT_REVISION" = ["pytest", "/opt/checks/test_parse.py::test_null"]
+# "SECOND_EXACT_REVISION" = ["pytest", "/opt/checks/test_parse.py::test_empty"]

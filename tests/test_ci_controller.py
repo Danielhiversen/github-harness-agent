@@ -15,7 +15,7 @@ from test_intake import pull
 
 @pytest.mark.parametrize(
     "scenario",
-    ["ci", "mixed", "stale", "retired", "clarification", "round-limit", "resume", "review-after-limit"],
+    ["ci", "mixed", "stale", "retired", "clarification", "round-limit", "resume", "review-after-limit", "human-rounds"],
 )
 def test_current_agent_ci_failure_can_update_existing_pr_once(
     tmp_path, monkeypatch, scenario
@@ -114,9 +114,11 @@ def test_current_agent_ci_failure_can_update_existing_pr_once(
         return ReviewBatch(request["head"]["sha"], feedback)
 
     monkeypatch.setattr(controller, "collect_reviews", collect_reviews)
-    monkeypatch.setattr(
-        controller, "reply_to_review", lambda *args, **kwargs: replies.append(kwargs)
-    )
+    def reply(*args, **kwargs):
+        replies.append(kwargs)
+        return len(replies)
+
+    monkeypatch.setattr(controller, "reply_to_review", reply)
     now = [100]
     store = Store(tmp_path / "job.db", lambda: now[0])
     data = {
@@ -132,9 +134,11 @@ def test_current_agent_ci_failure_can_update_existing_pr_once(
         "last_commit": agent_commit,
         "threads": [],
         "seen": [],
-        "round": 3 if scenario in {"round-limit", "resume", "review-after-limit"} else 0,
+        "round": 3 if scenario in {"round-limit", "resume", "review-after-limit", "human-rounds"} else 0,
         "adopted_at": "2026-01-01T00:00:00Z",
     }
+    if scenario in {"round-limit", "resume", "review-after-limit"}:
+        data["ci_round"] = 3
     if scenario == "resume":
         data["allowed_rounds"] = 4
     store.adopt_pull("owner/repo", 20, data, "agent/")
@@ -175,6 +179,7 @@ def test_current_agent_ci_failure_can_update_existing_pr_once(
         assert [item["name"] for item in persisted["last_evidence"]["ci_failures"]] == [
             "ci/circleci"
         ]
+        assert persisted["ci_round"] == data.get("ci_round", 0) + 1
         now[0] += 46
         run(store.claim())
         # The same context also reports failure on the agent's repair commit.

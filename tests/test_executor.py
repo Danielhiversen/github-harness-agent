@@ -552,7 +552,7 @@ def test_localized_review_requires_edit_or_blocker_after_three_inspection_turns(
                 },)
             elif turn == 4:
                 assert names == {"edit_file"}
-                assert "clarification" in messages[0]["content"]
+                assert "clarification" in messages[1]["content"]
                 if outcome == "blocker":
                     response.content = '{"clarification":"Which region key should be used?"}'
                 else:
@@ -813,7 +813,7 @@ def test_review_rollout_bounds_context_reads_and_stages_last_edit(
             turn = len(self.roles)
             if (
                 self.first_reminder_turn is None
-                and "still has no draft patch" in messages[0]["content"]
+                and "still has no draft patch" in messages[1]["content"]
             ):
                 self.first_reminder_turn = turn
             name = "read_task_context"
@@ -871,7 +871,8 @@ def test_empty_review_prose_reminds_once_without_spending_reserved_budget(
     class ProseGateway(ScriptedGateway):
         def complete(self, *, messages, **kwargs):
             reminder = "The checkout still has no patch"
-            assert messages[0]["content"].count(reminder) == bool(self.roles)
+            assert reminder not in messages[0]["content"]
+            assert messages[1]["content"].count(reminder) == bool(self.roles)
             return super().complete(messages=messages, **kwargs)
 
     task, source, runner = fixture
@@ -913,12 +914,12 @@ def test_review_finish_can_focus_once_on_missing_regression_tests(
             names = [tool["function"]["name"] for tool in tools]
             if names != ["edit_file"]:
                 assert names == ["run", "edit_file"]
-                assert "This turn is for" not in messages[0]["content"]
+                assert "This turn is for" not in messages[1]["content"]
                 return reply
             self.focused += 1
             assert (
                 "create a runnable new test file with edit_file"
-                in messages[0]["content"]
+                in messages[1]["content"]
             )
             if create_test:
                 reply.tool_calls = (

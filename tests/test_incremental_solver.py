@@ -22,6 +22,7 @@ from github_harness_agent.checkpoint import DraftCheckpoint, SolverRecovery
 from github_harness_agent.providers import ProviderExhausted
 from github_harness_agent.executor import (
     AttemptRejected,
+    ExecutionResult,
     Limits,
     PlainExecutor,
     ReviewRoundExhausted,
@@ -60,6 +61,77 @@ from github_harness_agent.worker import CommandOutputExceeded, ExecutionError
 SOURCE = "fixture_calc.py"
 NEW_TEST = "tests/test_review_regressions.py"
 BASE_SOURCE = "def first():\n    return -1\n\ndef second():\n    return -2\n"
+
+
+def test_review_diagnostics_reuse_only_the_exact_patch_and_verifier(monkeypatch):
+    from github_harness_agent import review_solver
+
+    runner = SimpleNamespace(image="sha256:one")
+    executor = SimpleNamespace(verification_runner=runner)
+    task = TaskSnapshot("fixture/repo", "a" * 40, "Fix review", (("pytest",),))
+    budget = _Budget(Limits(), lambda: False, task)
+    observations = []
+
+    def run(executor, task, archive, budget, patch, commands, *, pytest_runs, **kwargs):
+        observations.append((runner.image, patch))
+        pytest_runs[0] = _PytestRun(0, frozenset({"case"}), 0)
+        return {(0, "case"): "failed"}
+
+    monkeypatch.setattr(review_solver, "evidence", run)
+    diagnostics = review_solver._attempt_diagnostics(b"baseline", {})
+    for patch in (b"one", b"one", b"two"):
+        checks = {}
+        assert diagnostics(executor, task, b"baseline", budget, patch, task.checks, pytest_runs=checks)
+        assert checks[0].failed == {"case"}
+    runner.image = "sha256:two"
+    diagnostics(executor, task, b"baseline", budget, b"one", task.checks, pytest_runs={})
+    assert observations == [("sha256:one", b"one"), ("sha256:one", b"two"), ("sha256:two", b"one")]
+
+
+@pytest.mark.parametrize("mode", ["fresh", "retained", "disabled", "pinned"])
+def test_solver_fallback_is_one_ordinary_rollout_followed_by_verification(monkeypatch, mode):
+    from github_harness_agent import review_solver
+
+    transitions = []
+    task = TaskSnapshot(
+        "fixture/repo", "a" * 40, "Fix review", (("pytest",), ("operator",), ("operator",)),
+        verify_base_first=True,
+        pull_checks=(("operator",), ("operator",)),
+        review_recovery=SimpleNamespace(test_only=False),
+        save_checkpoint=lambda draft: None,
+        review_solver_fallback=mode != "disabled",
+        regression_base="b" * 40 if mode == "pinned" else None,
+    )
+    budget = _Budget(Limits(), lambda: False, task)
+
+    def specialized(executor, task, archive, budget, version):
+        assert task.pull_checks == (("operator",),)
+        assert task.checks == (("pytest",), ("operator",))
+        if mode == "retained":
+            task.save_checkpoint(DraftCheckpoint("harness2/base", task.base_sha, b"retained", guidance=_GUIDANCE))
+            raise ReviewRoundExhausted("retained", None, ())
+        raise review_solver._SolverNoProgress("no progress")
+
+    monkeypatch.setattr(review_solver, "solve", specialized)
+
+    def rollout(task, archive, budget, prompt, role, *, seed_draft, **kwargs):
+        transitions.append(("rollout", seed_draft.patch if seed_draft else None))
+        return b"candidate", "", None
+
+    def verify(task, archive, budget, patch, *, actor):
+        assert task.checks == (("pytest",), ("operator",))
+        transitions.append(("verify", patch))
+        return ExecutionResult(patch, (), (), {}, "digest")
+
+    executor = SimpleNamespace(_rollout=rollout, _verify=verify)
+    if mode in {"disabled", "pinned"}:
+        with pytest.raises(review_solver._SolverNoProgress):
+            verify_review_repair(executor, task, b"base", budget)
+        assert transitions == []
+        return
+    outcome = verify_review_repair(executor, task, b"base", budget)
+    assert transitions == [("rollout", b"retained" if mode == "retained" else None), ("verify", b"candidate")]
+    assert outcome.refinement.stages[0]["outcome"] == mode
 
 
 @pytest.mark.parametrize("report,expected_category,expected_message,expected_location", (
@@ -2257,6 +2329,7 @@ def test_delayed_stock_hedge_respects_durable_recovery_and_capacity(solver_case,
 
     primary_started, alternate_started, release_primary = Event(), Event(), Event()
     stock_requests = []
+    worker_wait = 120  # Deadlock guard for real Git and pytest work under parallel test load.
 
     class Gateway:
         def complete(self, *, role, messages, after_provider=None, **request):
@@ -2276,7 +2349,7 @@ def test_delayed_stock_hedge_respects_durable_recovery_and_capacity(solver_case,
                     route, content = "stalled", edit(SOURCE, "    return -3\n", "    return -4\n")
                 elif count == first:
                     primary_started.set()
-                    assert release_primary.wait(35)
+                    assert release_primary.wait(worker_wait)
                     route, content = "primary", "Malformed late reply" if hedged else fix
                 else:
                     alternate_started.set()
@@ -2294,7 +2367,7 @@ def test_delayed_stock_hedge_respects_durable_recovery_and_capacity(solver_case,
     with ThreadPoolExecutor(max_workers=1) as threads:
         future = threads.submit(solve, executor, task, archive.getvalue(), budget, "fixture-version")
         try:
-            assert primary_started.wait(30)
+            assert primary_started.wait(worker_wait)
             clock[0] = 59.0
             assert not alternate_started.wait(0.6)
             clock[0] = 60.0
@@ -2303,7 +2376,7 @@ def test_delayed_stock_hedge_respects_durable_recovery_and_capacity(solver_case,
             else:
                 assert not alternate_started.wait(1)
                 release_primary.set()
-            result = future.result(timeout=30)
+            result = future.result(timeout=worker_wait)
         finally:
             release_primary.set()
 
@@ -2312,7 +2385,7 @@ def test_delayed_stock_hedge_respects_durable_recovery_and_capacity(solver_case,
     if hedged:
         assert stock_requests[-2:] == [(stock_requests[-1][0], "stalled")] * 2
         assert [entry.route for entry in result.route_trace] == ["planner", "stalled", "alternate", "test-author"]
-        assert result.usage == {"requests": 4}
+        assert result.usage == {"requests": 4, "unmetered_attempts": 4}
         assert NEW_TEST.encode() in result.patch
         assert budget.model_requests_remaining() == 0
         if case == "continuation":
@@ -3995,7 +4068,7 @@ def test_solver_verifies_another_goal_while_a_provider_is_still_working(
     assert b"+    return 2\n" in result.patch
     assert all(b"broken_stock" not in checkpoint.patch for checkpoint in checkpoints)
     assert [route.route for route in result.route_trace] == expected_routes
-    assert result.usage == {"requests": len(expected_routes)}
+    assert result.usage == {"requests": len(expected_routes), "unmetered_attempts": len(expected_routes)}
     assert budget.model_requests_remaining() == 0
 
 
@@ -4139,7 +4212,7 @@ def test_review_fixture_audit_keeps_a_passing_draft_until_missing_coverage_is_ad
     assert "fixture for the second calculation" in gateway.prompts[2]
     assert b"def test_first_result" in result.patch
     assert b"def test_second_result" in result.patch
-    assert result.usage == {"requests": 2}
+    assert result.usage == {"requests": 2, "unmetered_attempts": 5}
     assert result.route_trace[-1].role == "planning"
     assert all(check.returncode == 0 for check in result.checks)
 
@@ -5570,8 +5643,8 @@ def test_scoped_rollout_paces_exact_edit_then_restores_verification(
                 raise ProviderExhausted(None)
             name, arguments = action
             if names == {"edit_file"}:
-                assert "exact" in messages[0]["content"].lower()
-                assert SOURCE in messages[0]["content"]
+                assert "exact" in messages[1]["content"].lower()
+                assert SOURCE in messages[1]["content"]
                 assert any(
                     "return -1" in str(item.get("content")) for item in messages[1:]
                 )
@@ -6589,8 +6662,8 @@ def test_repeated_checked_literal_replacements_open_the_method_with_direct_call_
     assert broader.complete_single_method
     assert broader.statement_fragment is None
     assert 2 in broader.allowed_rows and len(broader.allowed_rows) > 30
-    for evidence in ("Replacement A:", "Replacement B:", "control got 50", "target got 0"):
-        assert evidence in broader.prompt
+    for expected_text in ("Replacement A:", "Replacement B:", "control got 50", "target got 0"):
+        assert expected_text in broader.prompt
     assert "Direct call sites in the tentative file (read-only)" in broader.prompt
     assert "collected = collect(mode == 'full')" in broader.prompt
     assert "return min(collected, 50)" in broader.prompt

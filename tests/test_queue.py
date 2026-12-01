@@ -68,3 +68,21 @@ def test_only_pull_request_conversation_webhooks_enter_review_inbox(tmp_path):
         })
         assert response.status_code == 202
     assert [event["id"] for event in store.events()] == ["1"]
+
+
+def test_review_webhook_wake_survives_the_watcher_lease_save(tmp_path):
+    repo = "acme/widgets"
+    store = Store(tmp_path / "db", lambda: 100)
+    store.enqueue(repo, 1, {"stage": "watch", "pull": 2})
+    job = store.claim()
+    payload = {"repository": {"full_name": repo}, "issue": {"number": 2, "pull_request": {}},
+               "action": "created"}
+    body = json.dumps(payload).encode()
+    signature = hmac.new(b"secret", body, hashlib.sha256).hexdigest()
+    app = TestClient(create_app(store, b"secret", {repo}))
+    assert app.post("/webhook", content=body, headers={
+        "x-github-event": "issue_comment", "x-github-delivery": "review",
+        "x-hub-signature-256": "sha256=" + signature,
+    }).status_code == 202
+    store.save(job, "queued", delay=45)
+    assert Store(store.path, store.clock).claim()["issue"] == 1

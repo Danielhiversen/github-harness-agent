@@ -467,6 +467,23 @@ def test_aggregate_review_exhaustion_uses_existing_retry_ceiling(monkeypatch, tm
         now[0] = job["due"]
 
 
+def test_tracked_round_uses_the_finding_retry_limit(monkeypatch, tmp_path):
+    from github_harness_agent.executor import REVIEW_ROUND_EXHAUSTED, ReviewRoundExhausted
+
+    def run(store, job):
+        job["data"].update(active_review_key="comment:1", consecutive_failures=4,
+                           finding_progress={"key": "comment:1", "rejected_attempts": 5})
+        raise ReviewRoundExhausted(REVIEW_ROUND_EXHAUSTED, None, ())
+
+    repo, now, store, config = _provider_test_worker(monkeypatch, tmp_path, run)
+    _seed_retry_pull(store, repo, 20)
+    cli.run_worker(store, config, once=True, pull=(repo, 20))
+    row = _stored_job(store, "pull", 20)
+    assert row["state"] == "queued" and row["due"] > now[0]
+    assert row["data"]["finding_progress"]["next_retry_at"] == row["due"]
+    assert row["data"]["consecutive_failures"] == 4
+
+
 def test_provider_reset_preserves_aggregate_round_trace(monkeypatch, tmp_path):
     from github_harness_agent.executor import REVIEW_ROUND_EXHAUSTED
 

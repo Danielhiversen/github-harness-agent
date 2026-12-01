@@ -10,6 +10,19 @@ from .mentions import extract_mention, mention_users
 from .store import Store
 
 
+def _pull_to_wake(event, payload):
+    if event == "issue_comment":
+        parent = payload.get("issue")
+        if not isinstance(parent, dict) or not isinstance(parent.get("pull_request"), dict):
+            return None
+    elif event in {"pull_request", "pull_request_review", "pull_request_review_comment"}:
+        parent = payload.get("pull_request")
+    else:
+        return None
+    number = parent.get("number") if isinstance(parent, dict) else None
+    return number if type(number) is int and 0 < number <= 2**63 - 1 else None
+
+
 def create_app(store: Store, secret: bytes, repositories, bot_login=None):
     if not secret:
         raise ValueError("A webhook secret is required")
@@ -39,10 +52,11 @@ def create_app(store: Store, secret: bytes, repositories, bot_login=None):
         payload.pop("_agent_mention", None)
         installation_id = configs[repo].get("installation_id")
         installation = payload.get("installation")
-        if "installation" not in payload or installation_id is None or (
+        correct_installation = "installation" not in payload or installation_id is None or (
             isinstance(installation, dict) and type(installation.get("id")) is int
             and installation["id"] == installation_id
-        ):
+        )
+        if correct_installation:
             mention = extract_mention(event, payload, bot_login, allowlists[repo])
             if mention:
                 payload["_agent_mention"] = mention
@@ -55,12 +69,13 @@ def create_app(store: Store, secret: bytes, repositories, bot_login=None):
             "_agent_mention" in payload
             or event in {"issues", "pull_request", "pull_request_review", "pull_request_review_comment"}
             or event == "issue_comment" and (
-                (payload.get("issue") or {}).get("pull_request")
+                _pull_to_wake(event, payload) is not None
                 or payload.get("action") == "created"
-                and store.waiting_issue_question(repo, (payload.get("issue") or {}).get("number"))
+                and store.has_waiting_question(repo, (payload.get("issue") or {}).get("number"))
             )
         ):
-            store.receive(delivery, event, payload)
+            store.receive(delivery, event, payload,
+                          pull_wake=_pull_to_wake(event, payload) if correct_installation else None)
         return {"received": True}
 
     return app

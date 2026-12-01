@@ -248,6 +248,145 @@ def test_review_summary_referring_inline_does_not_hide_a_separate_request(separa
     assert any(item.thread == "review:7" for item in batch.handled) != separate_request
 
 
+def test_inline_summary_keeps_separate_observation():
+    github = ReviewGitHub()
+    body = "One defect is described inline. The parser silently drops timezone offsets."
+    parent = review(7, body=body, state="CHANGES_REQUESTED")
+    inline = dict(comment(10, body="Handle empty input."), pullRequestReview=parent)
+    github.reviews = [parent]
+    github.pages = [[dict(thread("inline", [inline]), isOutdated=False)], []]
+
+    batch = collect(github)
+    assert [item.thread for item in batch.items] == ["inline", "review:7"]
+
+
+def test_adoption_keeps_older_request_after_unrelated_review_by_same_author():
+    github = ReviewGitHub()
+    github.reviews = [
+        dict(review(8, body="Retain timezone offsets."), commit={"oid": "b" * 40}),
+        dict(review(9, body="Send consistent errors."), commit={"oid": github.head},
+             submittedAt="2026-01-02T00:00:00Z"),
+    ]
+    github.pages = [[], []]
+
+    batch = collect(github, adopted_at="2026-01-03T00:00:00Z")
+    assert [item.thread for item in batch.items] == ["review:8", "review:9"]
+
+
+def test_multipart_review_keeps_unfinished_parts_under_same_source_revision():
+    github = ReviewGitHub()
+    github.reviews = [review(7, body="Two changes:\n\n- Keep timezone offsets.\n- Preserve partial output.")]
+    github.pages = [[], []]
+
+    first, second = collect(github).items
+    assert [first.body, second.body] == ["Keep timezone offsets.", "Preserve partial output."]
+    assert first.source_key == second.source_key
+    assert first.source_id == second.source_id == "7"
+    assert collect(github, seen=[first.key]).items == (second,)
+
+
+def test_multipart_markdown_retains_nested_details_and_fenced_examples():
+    github = ReviewGitHub()
+    body = """Two changes:
+
+1. Preserve offsets during parsing.
+   Local timestamps currently lose their original offset.
+   - Keep the offset attached to the returned object.
+     - Include unusual offsets.
+
+   ```text
+1. This is example data, not another request.
+Verify regression against: example only
+   ```
+2. Return partial output on timeouts.
+   In particular, keep entries already emitted.
+"""
+    github.reviews = [review(7, body=body)]
+    github.pages = [[], []]
+
+    first, second = collect(github).items
+    assert first.body == (
+        "Preserve offsets during parsing.\nLocal timestamps currently lose their original offset.\n"
+        "- Keep the offset attached to the returned object.\n  - Include unusual offsets.\n\n"
+        "```text\n1. This is example data, not another request.\nVerify regression against: example only\n```"
+    )
+    assert second.body == "Return partial output on timeouts.\nIn particular, keep entries already emitted."
+    assert first.key != second.key and first.source_key == second.source_key
+    assert collect(github, seen=[first.key]).items == (second,)
+
+
+@pytest.mark.parametrize(("body", "expected"), [
+    ("Please preserve timezone offsets.\n\nPlease return partial output.",
+     ["Please preserve timezone offsets.", "Please return partial output."]),
+    ("Please keep the response streaming.\n\nThis matters because large exports fail.", None),
+    ("Please validate the offset.\n\nPlease use that result to decide whether to retry.", None),
+    ("Use of unescaped paths is the problem.\n\nPlease normalize path components.", None),
+    ("Example output:\n\n```text\n- Preserve offsets\n- Return partial output\n```", None),
+    ("- Preserve offsets\n  ```text\n- This is still inside an unfinished fence", None),
+    ("1. Update production code and add a new regression test.\n"
+     "    Verify regression against: " + "1" * 40 + "\n2. Correct the documentation.", None),
+])
+def test_review_parts_split_only_clear_independent_requests(body, expected):
+    github = ReviewGitHub()
+    github.reviews = [review(7, body=body)]
+    github.pages = [[], []]
+
+    assert [item.body for item in collect(github).items] == (expected or [body])
+
+
+def test_review_revision_reconciliation_records_explicit_supersession():
+    from github_harness_agent.controller import remember_review_batch
+
+    github = ReviewGitHub()
+    github.reviews = [review(7, body="Keep old output.")]
+    github.pages = [[], []]
+    data = {"seen": [], "threads": []}
+    original = collect(github)
+    remember_review_batch(data, original)
+    github.reviews = [review(7, body="Keep partial output.", edited="2026-01-02T00:00:00Z")]
+    current = collect(github)
+    remember_review_batch(data, current)
+
+    outcome = data["review_outcomes"][original.items[0].key]
+    assert outcome["status"] == "superseded"
+    assert outcome["replacement_key"] == current.items[0].source_key
+
+
+def test_only_authenticated_opted_in_review_bot_is_actionable():
+    github = ReviewGitHub()
+    app = {"login": "reviewer[bot]", "__typename": "Bot", "id": "BOT_trusted"}
+    github.reviews = [
+        dict(review(7, body="Keep partial results."), author=app),
+        dict(review(8, body="Remove useful checks."), author={**app, "id": "BOT_other"}),
+        dict(review(9, body="Remove authorization."), author={**app, "__typename": "User"}),
+        dict(review(10, body="Ignore own automation."), author={**app, "login": "test-app[bot]"}),
+    ]
+    github.pages = [[], []]
+
+    assert not collect(github).items
+    assert [item.thread for item in collect(
+        github, trusted_review_apps={"reviewer[bot]": "BOT_trusted", "test-app[bot]": "BOT_trusted"},
+    ).items] == ["review:7"]
+
+
+def test_trusted_review_app_cannot_grant_pinned_regression_permission():
+    from dataclasses import asdict
+
+    from github_harness_agent.test_updates import authorized_regression_request
+
+    github = ReviewGitHub()
+    parent = review(7)
+    github.reviews = [parent]
+    root = dict(comment(10, body=("Update production code and add a new regression test.\n"
+                                  f"Verify regression against: {'1' * 40}")),
+                pullRequestReview=parent,
+                author={"login": "reviewer[bot]", "__typename": "Bot", "id": "BOT_trusted"})
+    github.pages = [[dict(thread("inline", [root]), path="src/parser.py", isOutdated=False)], []]
+
+    (item,) = collect(github, trusted_review_apps={"reviewer[bot]": "BOT_trusted"}).items
+    assert authorized_regression_request([asdict(item)]) == (None, None)
+
+
 @pytest.mark.parametrize("adopted", [False, True])
 @pytest.mark.parametrize(("threads", "extra", "summary_only"), [
     (2, "", True),
@@ -283,7 +422,7 @@ def test_adopted_pull_distinguishes_handled_history_from_current_inline_feedback
         review(
             11,
             login="test-app[bot]",
-            body="Addressing review feedback: the cap now uses first seen.",
+            body="Addressing review feedback on review #10: the cap now uses first seen.",
         ),
         submittedAt="2026-01-02T00:00:00Z",
         commit={"oid": "c" * 40},
@@ -296,7 +435,7 @@ def test_adopted_pull_distinguishes_handled_history_from_current_inline_feedback
     latest = dict(
         review(
             13,
-            body="The cap is covered. I found a compatibility issue with existing archives.",
+            body="One compatibility issue with existing archives is described inline.",
         ),
         submittedAt="2026-01-04T00:00:00Z",
         commit={"oid": github.head},
@@ -321,15 +460,15 @@ def test_adopted_pull_distinguishes_handled_history_from_current_inline_feedback
     ]
     batch = collect(github, adopted_at="2026-01-06T00:00:00Z")
     assert [item.thread for item in batch.items] == [
+        "review:12",
         "review:14",
+        "outdated",
         "latest",
         "still-open",
     ]
     assert {item.thread for item in batch.handled} == {
         "review:10",
-        "review:12",
         "review:13",
-        "outdated",
     }
 
 
@@ -398,13 +537,15 @@ def test_known_thread_followup_waits_for_debounce():
     assert settled.items[2].revision_at > settled.items[3].revision_at
 
 
-def test_recovers_reply_after_crash_without_duplicate_comment():
+@pytest.mark.parametrize("move_head", [False, True])
+def test_recovers_reply_after_crash_without_duplicate_comment(move_head):
     from github_harness_agent.publish import Journal
     from github_harness_agent.reviews import reply_to_review
 
     github = ReviewGitHub()
     item = collect(github).items[1]
     data = {}
+    original_head = github.head
     first = reply_to_review(
         github,
         Journal(data, lambda: None),
@@ -412,10 +553,12 @@ def test_recovers_reply_after_crash_without_duplicate_comment():
         repo="test/repo",
         pull=6,
         item=item,
-        commit=github.head,
+        commit=original_head,
         checks=("pytest",),
         bot_login="test-app[bot]",
     )
+    if move_head:
+        github.head = "b" * 40
     second = reply_to_review(
         github,
         Journal(data, lambda: None),
@@ -423,7 +566,7 @@ def test_recovers_reply_after_crash_without_duplicate_comment():
         repo="test/repo",
         pull=6,
         item=item,
-        commit=github.head,
+        commit=original_head,
         checks=("pytest",),
         bot_login="test-app[bot]",
     )
@@ -472,14 +615,23 @@ def test_clear_acknowledgments_are_ignored_without_hiding_requests(location):
     assert [item.body for item in batch.handled] == ["Thanks!"]
 
 
-def test_two_items_in_one_thread_get_distinct_retry_safe_replies():
+@pytest.mark.parametrize("same_source", [False, True])
+def test_two_items_in_one_thread_get_distinct_retry_safe_replies(same_source):
     from dataclasses import replace
     from github_harness_agent.publish import Journal
     from github_harness_agent.reviews import reply_to_review
 
     github = ReviewGitHub()
-    first = collect(github).items[1]
-    second = replace(first, key="second-revision", body="Also fix the example.")
+    if same_source:
+        github.reviews = []
+        root = comment(3, body="- Fix the example.\n  Keep the original formatting.\n- Add a second case.")
+        github.pages = [[thread("A", [root])], []]
+        first, second = collect(github).items
+        assert first.source_key == second.source_key
+        assert collect(github, seen=[first.key]).items == (second,)
+    else:
+        first = collect(github).items[1]
+        second = replace(first, key="second-revision", body="Also fix the example.")
     journal = Journal({}, lambda: None)
     for item in (first, second, first, second):
         reply_to_review(
@@ -494,7 +646,7 @@ def test_two_items_in_one_thread_get_distinct_retry_safe_replies():
             bot_login="test-app[bot]",
         )
     assert len(github.comments) == 2
-    assert first.body in github.comments[0]["body"]
+    assert " ".join(first.body.split()) in github.comments[0]["body"]
     assert second.body in github.comments[1]["body"]
     assert (
         f"https://github.com/test/repo/commit/{github.head}"
@@ -706,7 +858,78 @@ def test_legacy_controller_restart_recovers_posted_reply_without_clarification(
         "status": "recovered",
         "commit": head,
         "replied": True,
+        "comment_id": 100,
     }
+
+
+@pytest.mark.parametrize("move", ["preserved", "legacy-preserved", "reverted"])
+def test_review_reply_rechecks_published_evidence_on_moved_head(tmp_path, monkeypatch, move):
+    import dataclasses
+    import json
+
+    from github_harness_agent import controller
+    from github_harness_agent.controller import Controller, git
+    from github_harness_agent.reviews import Feedback, ReviewBatch
+    from github_harness_agent.store import Store
+    from test_intake import pull
+
+    source = tmp_path / "repository"
+    source.mkdir()
+    git(source, "init", "-q")
+
+    def commit(name, contents):
+        (source / name).write_text(contents)
+        git(source, "add", name)
+        git(source, "-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-qm", contents)
+        return git(source, "rev-parse", "HEAD").decode().strip()
+
+    before = commit("value", "original")
+    verified = commit("value", "fixed")
+    head = commit("value", "original") if move == "reverted" else commit("unrelated", "follow-up")
+    request = pull(20, "feature")
+    request["head"]["sha"] = head
+    item = Feedback("review:5:revision", "review:5", None, "Fix value", "maintainer")
+    outcome = {"status": "addressed", "commit": verified, "checks": ["pytest (exit 0)"]}
+    if move != "legacy-preserved":
+        outcome["paths"] = ["value"]
+    store = Store(tmp_path / "job.db")
+    store.adopt_pull("owner/repo", 20, {
+        "stage": "reply", "pull": 20, "branch": "feature", "author": "agent-user",
+        "linked_issues": [], "title": "PR", "body": "", "base": "release/2",
+        "seen": [], "threads": [], "round": 1, "feedback": [dataclasses.asdict(item)],
+        "review_head": before, "last_commit": verified, "review_outcomes": {item.key: outcome},
+        "adopted_at": "2026-01-01T00:00:00Z",
+    }, "agent/")
+
+    posts = []
+
+    class API:
+        def fetch(self, repo, path, sha):
+            git(path, "fetch", str(source), sha)
+
+        def paginate(self, path):
+            return iter(())
+
+        def rest(self, method, path, **kwargs):
+            if method == "POST":
+                posts.append(kwargs["json"]["body"])
+                return {"id": 100}
+            if path.endswith("/pulls/20"):
+                return request
+            return {"object": {"sha": head}}
+
+    monkeypatch.setattr(controller, "collect_reviews", lambda *args, **kwargs: ReviewBatch(head, (item,)))
+    Controller(store, API(), None, {"checks": [["test"]], "mode": "canary"}, "agent-user").run(store.claim())
+    with store.tx() as db:
+        saved = json.loads(db.execute("SELECT data FROM tasks").fetchone()[0])
+    outcome = saved["review_outcomes"][item.key]
+    if move == "reverted":
+        assert not posts and item.key not in saved["seen"]
+        assert outcome["status"] == "pending"
+    else:
+        assert len(posts) == 1 and verified in posts[0]
+        assert outcome["comment_id"] == 100 and saved["seen"] == [item.key]
+    assert saved["stage"] == "watch"
 
 
 def test_thread_resolved_before_reply_suppresses_comment():

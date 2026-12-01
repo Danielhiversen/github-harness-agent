@@ -3,7 +3,7 @@ import json
 import pytest
 
 from github_harness_agent import controller
-from github_harness_agent.activity import control
+from github_harness_agent.activity import control, status
 from github_harness_agent.cli import _defer_provider
 from github_harness_agent.controller import Controller, git
 from github_harness_agent.executor import PlainExecutor
@@ -11,12 +11,17 @@ from github_harness_agent.providers import ProviderExhausted
 from github_harness_agent.reviews import Feedback, ReviewBatch
 from github_harness_agent.store import Store
 
-from test_executor import ScriptedGateway, fixture
+import test_executor
+from test_executor import ScriptedGateway
 from test_intake import pull
 
 
-def test_body_review_switches_once_and_pauses_without_spending_empty_budget_on_outage(
-    tmp_path, fixture, monkeypatch
+fixture = test_executor.fixture
+
+
+@pytest.mark.parametrize(("has_sibling", "token_limit"), [(False, None), (True, None), (True, 1)])
+def test_body_review_switches_once_and_blocks_only_the_finding_after_outage(
+    tmp_path, fixture, monkeypatch, has_sibling, token_limit
 ):
     task, source, runner = fixture
     head = task.base_sha
@@ -24,11 +29,12 @@ def test_body_review_switches_once_and_pauses_without_spending_empty_budget_on_o
     request = pull(19, branch)
     request["head"]["sha"] = request["base"]["sha"] = head
     finding = Feedback("body-finding", "", None, "Set the number to 4.", "maintainer")
+    sibling = Feedback("sibling", "", None, "Keep the number on disk.", "maintainer")
     reads = []
 
     def read_reviews(*args, **kwargs):
         reads.append(head)
-        return ReviewBatch(head, (finding,))
+        return ReviewBatch(head, (finding, sibling) if has_sibling else (finding,))
 
     monkeypatch.setattr(controller, "collect_reviews", read_reviews)
 
@@ -67,14 +73,28 @@ def test_body_review_switches_once_and_pauses_without_spending_empty_budget_on_o
         "threads": [], "round": 0,
     }, "agent/")
     gateway = NoEditGateway()
-    worker = Controller(
-        store, API(), PlainExecutor(runner, gateway), {"checks": task.checks}, "agent-user",
-    )
+    config = {"checks": task.checks}
+    if token_limit:
+        config["max_review_tokens"] = token_limit
+    worker = Controller(store, API(), PlainExecutor(runner, gateway), config, "agent-user")
 
     def saved():
         with store.tx() as db:
             row = db.execute("SELECT state,data FROM tasks").fetchone()
         return row["state"], json.loads(row["data"])
+
+    if token_limit:
+        worker.run(store.claim())
+        calls = len(gateway.roles)
+        assert calls > 0
+        worker.run(store.claim())
+        assert len(gateway.roles) == calls
+        blocked = saved()[1]["review_outcomes"][finding.key]
+        assert blocked["status"] == "blocked"
+        assert blocked["progress"]["token_budget"]["reported_tokens"] == calls * 3
+        worker.run(store.claim())
+        assert saved()[1]["active_review_key"] == sibling.key
+        return
 
     for count in (1, 2):
         worker.run(store.claim())
@@ -97,25 +117,30 @@ def test_body_review_switches_once_and_pauses_without_spending_empty_budget_on_o
     gateway.tools.clear()
     worker.run(store.claim())
     state, data = saved()
-    assert state == "paused"
+    assert state == "queued"
+    assert data["stage"] == "watch"
     assert len(reads) == 4
     assert len(gateway.tools) == 3
     assert "run" in gateway.tools[0]
     assert gateway.tools[1:] == [("edit_file",), ("edit_file",)]
-    assert data["finding_progress"] == {
+    blocked = data["review_outcomes"][finding.key]
+    assert blocked["status"] == "blocked"
+    assert blocked["progress"] == {
         "head": head, "key": finding.key, "attempts": 4, "empty_attempts": 3,
         "consecutive_empty": 3, "model_turns": len(gateway.roles) + 1,
         "accepted_edits": 0, "rejected_edits": 0, "strategy": "focused_edit",
-        "last_verification": "not_run",
+        "last_verification": "not_run", "rejected_attempts": 3,
     }
-    assert finding.key in data["pause_reason"] and head[:12] in data["pause_reason"]
-    assert "focused edit attempt" in data["pause_reason"]
-    assert store.claim() is None
-    control(store, repo, 19, "resume")
-    _, resumed = saved()
-    assert resumed["finding_progress"]["consecutive_empty"] == 0
-    assert resumed["finding_progress"]["empty_attempts"] == 3
-    assert resumed["finding_progress"]["strategy"] == "standard"
+    assert "focused edit attempt" in blocked["reason"]
+    assert [entry["key"] for entry in next(status(store, repo, 19))["blocked_findings"]] == [finding.key]
+    if has_sibling:
+        worker.run(store.claim())
+        _, following = saved()
+        assert following["active_review_key"] == sibling.key
+        assert following["review_outcomes"][finding.key]["status"] == "blocked"
+        return
+
+    control(store, repo, 19, "retry")
     gateway.tools.clear()
     worker.run(store.claim())
     assert all("run" in tools for tools in gateway.tools)

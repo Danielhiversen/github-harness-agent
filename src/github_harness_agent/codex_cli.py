@@ -2,6 +2,7 @@
 
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 import signal
 import subprocess
@@ -11,8 +12,10 @@ from uuid import uuid4
 from .providers import (
     CODEX_MODEL,
     CODEX_ROUTE,
+    DEFAULT_REQUEST_BYTES,
     DEFAULT_REQUEST_TIMEOUT,
     MAX_REQUEST_TIMEOUT,
+    ROLE_OUTPUT_TOKENS,
     Completion,
     ProviderExhausted,
     _ModelIdentity,
@@ -20,6 +23,7 @@ from .providers import (
     _decode,
     _response_tokens,
 )
+from .task_context import wire_size
 
 
 _IDENTITY = _ModelIdentity(CODEX_ROUTE, CODEX_MODEL, "openai")
@@ -119,13 +123,50 @@ def _invoke(prompt, timeout):
                     os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                process.communicate()
-                raise
+                output, _ = process.communicate()
+                raise ProviderExhausted(
+                    None, {CODEX_ROUTE: "upstream timeout"}, usage=_reported_usage(output)
+                ) from None
             if process.returncode:
                 raise ProviderExhausted(
-                    None, {CODEX_ROUTE: "Codex CLI exited unsuccessfully"}
+                    None, {CODEX_ROUTE: "Codex CLI exited unsuccessfully"},
+                    usage=_reported_usage(output),
                 )
         return output
+
+
+def codex_prompt(role, messages, tools, max_output_tokens):
+    output_limit = max_output_tokens or ROLE_OUTPUT_TOKENS.get(role)
+    payload = {"role": role, "messages": list(messages), "tools": list(tools)}
+    if output_limit is not None:
+        payload["max_output_tokens"] = output_limit
+    size = wire_size(payload) + wire_size(_SCHEMA) + wire_size(_INSTRUCTIONS)
+    if size > DEFAULT_REQUEST_BYTES:
+        raise ProviderExhausted(
+            None, {CODEX_ROUTE: "serialized request exceeds route limit"},
+            usage={"input_tokens": 0, "output_tokens": 0},
+        )
+    return json.dumps(payload, ensure_ascii=False), size, output_limit
+
+
+def _codex_counts(usage):
+    return _response_tokens(_IDENTITY, {"usage": {
+        "prompt_tokens": usage.get("input_tokens"),
+        "completion_tokens": usage.get("output_tokens"),
+        "prompt_tokens_details": {"cached_tokens": usage.get("cached_input_tokens")},
+    }})
+
+
+def _reported_usage(output):
+    counts = None
+    for line in (output or b"").splitlines():
+        try:
+            event = json.loads(line)
+            if event.get("type") in {"turn.completed", "turn.failed"}:
+                counts = _codex_counts(event.get("usage") or {}) or counts
+        except (AttributeError, TypeError, ValueError):
+            continue
+    return counts
 
 
 def complete_codex(
@@ -149,18 +190,25 @@ def complete_codex(
         timeout if timeout is not None else DEFAULT_REQUEST_TIMEOUT, MAX_REQUEST_TIMEOUT
     )
     if limit <= 0:
-        raise ProviderExhausted(None, {CODEX_ROUTE: "deadline exceeded"})
-    payload = {"role": role, "messages": list(messages), "tools": list(tools)}
-    if max_output_tokens is not None:
-        payload["max_output_tokens"] = max_output_tokens
+        raise ProviderExhausted(
+            None, {CODEX_ROUTE: "deadline exceeded"},
+            usage={"input_tokens": 0, "output_tokens": 0},
+        )
+    prompt, _, output_limit = codex_prompt(role, messages, tools, max_output_tokens)
     try:
-        output = _invoke(json.dumps(payload, ensure_ascii=False), limit)
-    except subprocess.TimeoutExpired:
-        raise ProviderExhausted(None, {CODEX_ROUTE: "upstream timeout"}) from None
+        output = _invoke(prompt, limit)
+    except subprocess.TimeoutExpired as error:
+        raise ProviderExhausted(
+            None, {CODEX_ROUTE: "upstream timeout"}, usage=_reported_usage(error.output)
+        ) from None
     except OSError:
-        raise ProviderExhausted(None, {CODEX_ROUTE: "Codex CLI unavailable"}) from None
+        raise ProviderExhausted(
+            None, {CODEX_ROUTE: "Codex CLI unavailable"},
+            usage={"input_tokens": 0, "output_tokens": 0},
+        ) from None
 
-    answer = usage = counts = None
+    counts = _reported_usage(output)
+    answer = usage = None
     unexpected_activity = False
     try:
         for line in output.splitlines():
@@ -177,17 +225,9 @@ def complete_codex(
                 raise ValueError("Incomplete turn")
         if not isinstance(usage, dict):
             raise ValueError("Incomplete turn")
-        token_usage = {
-            "usage": {
-                "prompt_tokens": usage["input_tokens"],
-                "completion_tokens": usage["output_tokens"],
-            }
-        }
-        counts = _response_tokens(_IDENTITY, token_usage)
-        if (
-            max_output_tokens is not None
-            and counts["output_tokens"] > max_output_tokens
-        ):
+        if counts is None or {"input_tokens", "output_tokens"} - counts.keys():
+            raise ValueError("Incomplete turn usage")
+        if output_limit is not None and counts["output_tokens"] > output_limit:
             raise ProviderExhausted(
                 None, {CODEX_ROUTE: "output token limit exceeded"}, usage=counts
             )
@@ -202,7 +242,6 @@ def complete_codex(
                 "choices": [
                     {"message": {"content": reply["content"], "tool_calls": calls}}
                 ],
-                **token_usage,
             },
             tools,
         )
@@ -220,6 +259,6 @@ def complete_codex(
         raise ProviderExhausted(
             None,
             {CODEX_ROUTE: "initial coding response did not use a tool"},
-            usage=result.usage,
+            usage=counts,
         )
-    return result
+    return replace(result, usage=counts)

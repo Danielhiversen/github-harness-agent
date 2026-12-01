@@ -152,6 +152,24 @@ def test_inline_reply_to_an_old_comment_reads_its_parent():
     assert "What happens when the retry expires?" in prompt
 
 
+def test_tagged_review_indexes_every_comment_and_retains_long_middle():
+    rows = [{"id": i, "path": "retry.py", "line": i, "body": f"Finding {i}."} for i in range(1, 103)]
+    rows[-1]["body"] = "a" * 2000 + "AFTER SIX COMMENTS" + "b" * 2000
+    api = GitHub({"issues/9/comments": [], "pulls/9/reviews": [], "pulls/9/files": [],
+                  "pulls/9/reviews/101/comments": rows})
+    context = build_mention_context(api, "org/repo", mention("pull", "review"), {"title": "Fix every finding"})
+    index = ""
+    page = 1
+    while page:
+        result = context.read("tagged-review-index", page)
+        index += result["content"]
+        page = result["next_page"]
+    assert "tagged-comment-102" in index
+    assert "AFTER SIX COMMENTS" in context.read("tagged-comment-102", 2)["content"]
+    assert "102 inline comments" in context.instructions
+    assert "AFTER SIX COMMENTS" not in context.instructions
+
+
 def test_preserves_controller_guidance_failure_and_additional_instructions():
     api = GitHub({"issues/9/comments": []})
     context = build_mention_context(

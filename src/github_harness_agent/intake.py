@@ -166,7 +166,9 @@ def reconcile(api, store, repo, config):
         if question:
             answer = maintainer_answer(
                 api, repo, number, question, config["bot_login"], maintainer,
-                **({"reserve_mentions": True} if "mention_users" in config else {}),
+                reserved=lambda identifier, body, revision: store.owns_mention_revision(
+                    repo, "comment", identifier, body, revision
+                ),
             )
             if answer:
                 store.refresh_issue(repo, number, issue, answer=answer, bug_label=bug_label)

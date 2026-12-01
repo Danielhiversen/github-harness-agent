@@ -31,7 +31,17 @@ With an explicit `verification_image`, set `rollout_requests` to cap model turns
 
 To process only an existing adopted PR job, run `uv run github-harness-agent --config agent.toml once --repo example/project --pull 20`. The job must be due or have an expired lease.
 
-The controller checks the reviewer and PR head, skips acknowledgments such as “Thanks!”, and verifies each actionable review item separately. It records which commit and checks address the item, or posts a clarification on that item. Provider failures advance to the next eligible free provider. When all routes fail, the job stays queued for a later attempt with backoff and respects provider cooldowns. On startup the worker recovers jobs that older releases paused for provider exhaustion. Other persistent failures and the three-round review limit can still pause a job. Inspect paused jobs before intervention. To roll back, stop the worker, run `uv run github-harness-agent --config agent.toml fence`, reconcile each open branch and PR, then assign outstanding issues to one owner before restoring incumbent intake.
+The controller checks the reviewer and PR head, records acknowledgments such as “Thanks!”, and verifies actionable findings individually by default. It records the commit, relevant source evidence, checks and reply ID, or asks for clarification on the item. A finding that exhausts its retries remains visible in `blocked_findings` while the worker continues with other feedback. Set `max_review_attempts` to cap rejected attempts per finding. It defaults to five. Set `max_review_tokens` for an optional token budget across worker runs. Incomplete usage can block another attempt when this budget is enabled. Provider failures advance to the next eligible free provider and respect provider cooldowns. To roll back, stop the worker, run `uv run github-harness-agent --config agent.toml fence`, reconcile each open branch and PR, then assign outstanding issues to one owner before restoring incumbent intake.
+
+Set `trusted_review_apps` to opt in to automated findings. Map each GitHub bot login to its authenticated GraphQL bot node ID. An opted-in app can report findings. Human maintainer authorization is required for changes to protected tests and pinned regression directives.
+
+Explicit questions receive a reply with links to the pinned source lines. Mixed requests get a verified change and an explanation of the resulting behavior. Reply to an inline clarification on its thread. For a PR conversation question, include the reference from the bot's question. An authorized reply can resume the original request and its saved work.
+
+A single request such as “Change `config/settings.txt` to contain the exact line `enabled = true`” can receive an already-satisfied reply. The worker checks the complete line in the named tracked file at the public commit and links to it. This path uses zero model calls and leaves repository branches untouched. Requests that need edits or further verification go through the coding flow.
+
+Two Harness2 options default to false. `verify_before_refinement` checks the initial first-PR candidate and returns it immediately when it passes. `review_solver_fallback` allows one ordinary coding pass when an eligible specialized repair stalls and enough verification budget remains.
+
+For findings with a known common cause, an operator can declare a group of two or three exact inline revisions on the same Python file. Give each member a distinct named pytest case in the verification image and register its full argument vector in the PR's `pull_checks`. Each member needs an assertion failure on the original checkout and a pass on the shared candidate. A missing proof, edit or clarification returns the work to individual handling. The example configuration shows the group format. [Example configuration](agent.example.toml)
 
 ### Monitor or resume a pull request
 
@@ -46,7 +56,7 @@ The `token_usage` field accumulates reported input and output tokens across impl
 
 The worker saves bounded patches after editing commands. A replacement worker restores the matching draft, including its last command results, and checks it in a fresh workspace before publication. Harness2 keeps each candidate's draft separately. If the selected refinement of a recovered draft fails verification, the worker can verify the completed base candidate against the same checks before publishing. Reviewers can supply long threads and CI diagnostics. The initial prompt contains a bounded excerpt and the worker can request individual pages when it needs more detail.
 
-After a push the controller checks both GitHub Check Runs and individual commit statuses, including CircleCI reports. A new failure on the agent's recorded PR head can schedule a repair without a human review. The controller verifies that the failure and branch head are still current before pushing. Repeated failures are bounded by the repair policy.
+After a push the controller checks both GitHub Check Runs and individual commit statuses, including CircleCI reports. A new failure on the agent's recorded PR head can schedule a CI repair. The controller verifies that the failure and branch head are still current before pushing. `allowed_ci_rounds` controls the separate CI repair allowance and defaults to three.
 
 Before creating an issue branch, the controller fetches the current target branch. It rebases existing task commits against the PR's current target before editing and refreshes the target again before pushing. If replaying the commits conflicts, the controller compares the final PR tree and the target with their common ancestor. It can replay the combined result as a single commit on the target when Git can merge the final changes or the target already covers the conflicting ignore rules or pytest discovery paths. Ambiguous conflicts pause the job for a maintainer. If the target advances during execution, the controller rebases the patch and reruns the required checks. Pushing with an expected branch head protects concurrent contributors' commits.
 
@@ -72,6 +82,10 @@ An allowed user can write, for example, “@your-github-app please fix the empty
 The worker passes the tagged message to the configured coding backend with the title, description and recent conversation. For a PR it also includes review and diff excerpts and works from the PR head. Issue mentions can start work without assignment and respect configured label and dependency gates. Shadow mode saves the verified patch locally. In canary mode an issue mention opens a PR, and a PR mention updates its same-repository feature branch. For a fork or a default branch the agent posts a link to a verified commit for cherry-picking.
 
 Run `status --repo example/project` to find a mention's delivery ID. Select that job with `--repo example/project --delivery ID` for `status`, `pause`, `retry` or `resume`.
+
+When an issue mention opens a PR, the worker registers a watcher for subsequent authorized review feedback in both App and named-account mode. It can recover the watcher after publication. Tagged reviews include a pageable index of their inline findings.
+
+A second issue mention with the same request links to the existing verified PR. A distinct follow-up uses the current head of that bot-owned PR, reruns its checks, and replies on the original issue. If the branch or ownership cannot be verified, the worker asks for clarification. A new authorized request can proceed after an earlier PR closed without merging.
 
 To use the Codex CLI as the model for one task, start your message with the configured bot handle followed by `--codex`.
 

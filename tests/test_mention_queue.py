@@ -70,6 +70,47 @@ def test_failed_mention_insert_rolls_back_inbox(tmp_path):
 
 
 @pytest.mark.parametrize("mention_first", [True, False])
+def test_issue_publication_owner_survives_a_restart_and_other_intake(tmp_path, mention_first):
+    store = Store(tmp_path / "db", lambda: 100)
+
+    def assignment():
+        store.enqueue(REPO, 42, {"stage": "implement"})
+
+    def mention():
+        receive(store, "event")
+
+    first, second = (mention, assignment) if mention_first else (assignment, mention)
+    first()
+    owner = store.claim()
+    assert store.claim_issue_publication(owner, 42) is None
+    second()
+    assert store.claim() is None
+    store.record_issue_publication(owner, 42, 81)
+    store.save(owner, "complete")
+    store = Store(store.path, store.clock)
+    contender = store.claim()
+    assert contender["kind"] != owner["kind"]
+    assert store.claim_issue_publication(contender, 42) == 81
+    store.retire_closed_issue_pull(contender, 42, 81)
+    assert store.claim_issue_publication(contender, 42) is None
+
+
+def test_issue_followup_binds_to_the_pull_lease_before_checkout(tmp_path):
+    store = Store(tmp_path / "db", lambda: 100)
+    store.adopt_pull(REPO, 81, {
+        "stage": "watch", "pull": 81, "branch": "agent/topic", "author": "widget-helper[bot]",
+        "linked_issues": [42],
+    }, "agent/")
+    watcher = store.claim()
+    receive(store, "event")
+    mention = store.claim()
+    assert not store.bind_issue_followup(mention, 81, "agent/topic")
+    store.save(watcher, "queued")
+    assert store.bind_issue_followup(mention, 81, "agent/topic")
+    assert Store(store.path, store.clock).claim() is None
+
+
+@pytest.mark.parametrize("mention_first", [True, False])
 def test_mention_and_normal_assignment_share_the_pull_lease(tmp_path, mention_first):
     store = Store(tmp_path / "db", lambda: 100)
 

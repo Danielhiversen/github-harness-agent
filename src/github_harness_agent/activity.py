@@ -18,7 +18,22 @@ CREATE TABLE IF NOT EXISTS model_activity(
 USAGE_TABLE = """
 CREATE TABLE IF NOT EXISTS model_usage(
  call TEXT PRIMARY KEY, repo TEXT, kind TEXT, issue INTEGER, lease TEXT,
- input_tokens INTEGER, output_tokens INTEGER, complete INTEGER NOT NULL)
+  input_tokens INTEGER, output_tokens INTEGER, complete INTEGER NOT NULL,
+ cached_input_tokens INTEGER, revision TEXT)
+"""
+
+ATTEMPT_TABLE = """
+CREATE TABLE IF NOT EXISTS model_attempts(
+  id TEXT PRIMARY KEY, call TEXT NOT NULL, lease TEXT NOT NULL, revision TEXT,
+  role TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
+  request_bytes INTEGER NOT NULL, max_output_tokens INTEGER, outcome TEXT,
+  input_tokens INTEGER, output_tokens INTEGER, cached_input_tokens INTEGER,
+  complete INTEGER NOT NULL DEFAULT 0)
+"""
+
+READ_METRICS_TABLE = """
+CREATE TABLE IF NOT EXISTS model_read_metrics(
+  call TEXT PRIMARY KEY, read_requests INTEGER NOT NULL, repeat_reads INTEGER NOT NULL)
 """
 
 
@@ -32,7 +47,7 @@ def token_counts(usage):
     return inputs, outputs, bool(complete)
 
 
-def observed_call(task, gateway, **request):
+def observed_call(task, gateway, *, read_metrics=None, **request):
     observe = task.observe_model
     if observe is None:
         return gateway.complete(**request)
@@ -44,6 +59,10 @@ def observed_call(task, gateway, **request):
             request["on_attempt"] = lambda provider, model: observe(
                 call, "attempt", role, provider, model
             )
+            request["on_attempt_event"] = lambda event: observe(
+                call, "upstream_" + event["phase"], role,
+                event["provider"], event["model"], event,
+            )
         result = gateway.complete(**request)
     except BaseException as error:
         observe(call, "end", role, None, None, getattr(error, "usage", None))
@@ -51,6 +70,8 @@ def observed_call(task, gateway, **request):
     observe(
         call, "success", role, result.route, result.model or result.configured_model, result.usage
     )
+    if read_metrics is not None and (counts := read_metrics(result, role)):
+        observe(call, "read_metrics", role, None, None, counts)
     return result
 
 
@@ -109,7 +130,7 @@ def _active_finding(data, repo, pull):
         "pending_count": len(data.get("deferred_review_keys", ())),
         **{name: progress.get(name) for name in (
             "attempts", "model_turns", "accepted_edits", "rejected_edits",
-            "empty_attempts", "consecutive_empty", "strategy", "last_verification",
+             "empty_attempts", "consecutive_empty", "strategy", "last_verification", "token_budget",
         )},
     }
 
@@ -147,8 +168,22 @@ def status(store, repo=None, pull=None, *, issue=None, delivery=None):
             usage = db.execute(
                 """SELECT count(*) AS calls, coalesce(sum(input_tokens),0) AS input_tokens,
                    coalesce(sum(output_tokens),0) AS output_tokens,
+                   sum(cached_input_tokens) AS cached_input_tokens,
                    count(*) - coalesce(sum(complete),0) AS incomplete_calls
                    FROM model_usage WHERE repo=? AND kind=? AND issue=?""", key,
+            ).fetchone()
+            attempts = db.execute(
+                """SELECT coalesce(sum(a.outcome IS NULL OR a.outcome!='undispatched'),0) AS attempts,
+                   coalesce(sum(a.complete=0),0) AS incomplete_attempts,
+                   coalesce(sum(a.outcome='undispatched'),0) AS undispatched
+                   FROM model_attempts a JOIN model_usage u ON a.call=u.call
+                   WHERE u.repo=? AND u.kind=? AND u.issue=?""", key,
+            ).fetchone()
+            reads = db.execute(
+                """SELECT coalesce(sum(m.read_requests),0) AS requests,
+                   coalesce(sum(m.repeat_reads),0) AS repeated
+                   FROM model_read_metrics m JOIN model_usage u ON m.call=u.call
+                   WHERE u.repo=? AND u.kind=? AND u.issue=?""", key,
             ).fetchone()
             yield {
                 **{
@@ -165,11 +200,20 @@ def status(store, repo=None, pull=None, *, issue=None, delivery=None):
                 "issue": issue_number,
                 "pull": pull_number,
                 "active_finding": _active_finding(data, row["repo"], pull_number),
+                "blocked_findings": [
+                    {"key": key, **{name: finding.get(name) for name in (
+                        "head", "path", "line", "reason", "progress", "retry_at",
+                    )}}
+                    for key, finding in data.get("review_outcomes", {}).items()
+                    if finding.get("status") == "blocked"
+                ],
                 "branch": data.get("branch"),
                 "stage": data.get("stage"),
                 "last_commit": data.get("last_commit"),
                 "active_calls": active,
-                "token_usage": dict(usage),
+                "token_usage": {name: value for name, value in dict(usage).items() if value is not None},
+                "upstream_attempts": dict(attempts),
+                "repository_reads": dict(reads),
                 "last_successful_call": success,
                 "next_retry_at": _iso(row["due"]) if row["state"] == "queued" else None,
                 "last_error": last_error,
@@ -207,6 +251,12 @@ def control(store, repo, pull, command, *, issue=None, delivery=None):
         if command == "pause":
             data["pause_reason"] = f"operator paused this {target}"
             next_state = "paused"
+        if command == "retry":
+            for finding in data.get("review_outcomes", {}).values():
+                if finding.get("status") == "blocked":
+                    finding.update(status="pending", reason=None, retry_at=None)
+                    if progress := finding.get("progress"):
+                        progress.update(consecutive_empty=0, rejected_attempts=0, strategy="standard")
         if command == "resume":
             if (data.get("issue_question") or {}).get("comment_id"):
                 next_state = "waiting"

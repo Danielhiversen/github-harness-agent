@@ -49,7 +49,8 @@ def test_candidate_diagnostics_log_check_categories_without_private_data(caplog)
         "changed-checks", "changed-image", "changed-protection", "legacy-policy",
         "resumed-repair-changed-checks",
         "moving-operator-failure", "partial-review", "edited-issue", "unassigned-issue",
-        "withdrawn-review", "edited-prepared-review", "withdrawn-after-push",
+        "withdrawn-review", "edited-prepared-review", "withdrawn-after-push", "green-unrelated",
+        "reclassified-pre-push",
     ],
 )
 def test_issue_and_review_update_the_same_pull(tmp_path, monkeypatch, scenario, caplog):
@@ -157,7 +158,7 @@ def test_issue_and_review_update_the_same_pull(tmp_path, monkeypatch, scenario, 
 
         def push(self, name, path, branch, expected_head, commit, **kwargs):
             nonlocal move_at_push, review_changed, interrupt_push
-            if self.pulls and scenario == "withdrawn-review":
+            if self.pulls and scenario in {"withdrawn-review", "reclassified-pre-push"}:
                 review_changed = True
             if self.pulls and interrupt_push and scenario == "edited-prepared-review":
                 interrupt_push = False
@@ -420,14 +421,18 @@ def test_issue_and_review_update_the_same_pull(tmp_path, monkeypatch, scenario, 
     )
     def live_reviews(*args, seen, **kwargs):
         candidates = (item, ambiguous)
+        if scenario == "green-unrelated":
+            candidates = (replace(item, path="unrelated.py", outdated=False, line=1),)
         if scenario == "partial-review":
             candidates = (item, second, ambiguous)
-        elif review_race or operator_failure or scenario == "resumed-repair-changed-checks":
+        elif review_race or operator_failure or scenario in {"resumed-repair-changed-checks", "reclassified-pre-push"}:
             candidates = (item,)
         if review_changed:
             candidates = ()
             if scenario == "edited-prepared-review":
                 candidates = (replace(item, key="edited-revision", body="Keep the original value."),)
+            if scenario == "reclassified-pre-push":
+                return ReviewBatch(api.branch, (second,), handled=(replace(item, disposition="context"),))
         return ReviewBatch(api.branch, tuple(candidate for candidate in candidates if candidate.key not in seen))
 
     monkeypatch.setattr(controller, "collect_reviews", live_reviews)
@@ -440,6 +445,7 @@ def test_issue_and_review_update_the_same_pull(tmp_path, monkeypatch, scenario, 
             lag = False
             raise controller.StaleHead("PR view still reports pre-push head")
         replies.append(kw)
+        return len(replies)
 
     monkeypatch.setattr(controller, "reply_to_review", reply)
     clock[0] += 46
@@ -528,6 +534,20 @@ def test_issue_and_review_update_the_same_pull(tmp_path, monkeypatch, scenario, 
         assert api.branch == first and api.pushes == push_count and not replies
         return
     run(db.claim())
+    if scenario == "reclassified-pre-push":
+        assert api.pushes == push_count + 1
+        clock[0] += 16
+        run(db.claim())
+        assert replies[-1]["item"].key == item.key
+        assert replies[-1]["commit"] == api.branch
+        assert "Replaced `one` with `two` in `value`" in replies[-1]["behavior"]
+        return
+    if scenario == "green-unrelated":
+        assert api.pushes == push_count and api.branch == first
+        run(db.claim())
+        assert len(replies) == 1 and replies[0]["commit"] is None
+        assert replies[0]["question"]
+        return
     if scenario in {"edited-prepared-review", "withdrawn-after-push"}:
         review_changed = True
         clock[0] += 6
@@ -700,7 +720,7 @@ def test_adopted_job_repairs_only_the_existing_branch_without_issue_eligibility(
                 refinement=None,
             )
 
-    review = Feedback("review-key", "thread", 42, "Outstanding fix", "reviewer")
+    review = Feedback("review-key", "thread", 42, "Outstanding fix", "reviewer", "value", 1)
     monkeypatch.setattr(
         controller,
         "collect_reviews",
